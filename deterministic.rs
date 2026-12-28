@@ -5,6 +5,7 @@ pub const MAX_SCHED_SLOTS: usize = 64;
 pub const AUTH_KEY_LEN: usize = 32;
 pub const Q16_UNIT: u32 = 65_536;
 pub const Q16_HALF: u32 = 32_768;
+pub const MAX_AUTH_FAILURES_BEFORE_LOCK: u64 = 16;
 
 const _: () = assert!(MAX_SCHED_SLOTS == 64);
 
@@ -33,6 +34,7 @@ pub enum SchedAuditEvent {
     TaskRemoved = 9,
     SlotFault = 10,
     KeyRotated = 11,
+    AuthLocked = 12,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub enum SchedError {
     InvalidSlotState = 6,
     SlotOccupied = 7,
     InvariantViolation = 8,
+    AuthLocked = 9,
+    StaleEpoch = 10,
 }
 
 #[repr(C, align(128))]
@@ -157,7 +161,10 @@ pub struct DeterministicScheduler {
     age_interval_ticks: u32,
     age_ceiling: u8,
     key_provisioned: bool,
+    auth_locked: bool,
     auth_denials: u64,
+    consecutive_auth_failures: u64,
+    key_epoch: u64,
     last_event: SchedAuditEvent,
     auth_key: [u8; AUTH_KEY_LEN],
 }
@@ -166,6 +173,8 @@ impl Drop for DeterministicScheduler {
     fn drop(&mut self) {
         scrub_key(&mut self.auth_key);
         self.key_provisioned = false;
+        self.key_epoch = 0;
+        self.consecutive_auth_failures = 0;
     }
 }
 
@@ -184,7 +193,10 @@ impl DeterministicScheduler {
             },
             age_ceiling: if age_ceiling == 0 { 1 } else { age_ceiling },
             key_provisioned: false,
+            auth_locked: false,
             auth_denials: 0,
+            consecutive_auth_failures: 0,
+            key_epoch: 0,
             last_event: SchedAuditEvent::None,
             auth_key: [0u8; AUTH_KEY_LEN],
         }
@@ -218,8 +230,17 @@ impl DeterministicScheduler {
     pub const fn key_provisioned(&self) -> bool {
         self.key_provisioned
     }
+    pub const fn is_auth_locked(&self) -> bool {
+        self.auth_locked
+    }
+    pub const fn key_epoch(&self) -> u64 {
+        self.key_epoch
+    }
     pub const fn auth_denials(&self) -> u64 {
         self.auth_denials
+    }
+    pub const fn consecutive_auth_failures(&self) -> u64 {
+        self.consecutive_auth_failures
     }
     pub const fn last_event(&self) -> SchedAuditEvent {
         self.last_event
@@ -257,35 +278,99 @@ impl DeterministicScheduler {
         }
     }
 
-    fn deny(&mut self, error: SchedError) -> SchedError {
+    fn record_auth_failure(&mut self, error: SchedError) -> SchedError {
         self.auth_denials = self.auth_denials.saturating_add(1);
+        self.consecutive_auth_failures = self.consecutive_auth_failures.saturating_add(1);
+        if self.consecutive_auth_failures >= MAX_AUTH_FAILURES_BEFORE_LOCK {
+            self.auth_locked = true;
+            self.last_event = SchedAuditEvent::AuthLocked;
+            return SchedError::AuthLocked;
+        }
         self.last_event = SchedAuditEvent::AuthDenied;
         error
     }
 
+    fn record_auth_success(&mut self) {
+        self.consecutive_auth_failures = 0;
+    }
+
+    fn deny(&mut self, error: SchedError) -> SchedError {
+        self.record_auth_failure(error)
+    }
+
     pub fn provision_auth_key(&mut self, key: &[u8; AUTH_KEY_LEN]) -> Result<(), SchedError> {
+        self.provision_auth_key_with_epoch(key, 1)
+    }
+
+    pub fn provision_auth_key_with_epoch(
+        &mut self,
+        key: &[u8; AUTH_KEY_LEN],
+        epoch: u64,
+    ) -> Result<(), SchedError> {
+        if epoch == 0 {
+            return Err(SchedError::InvalidParameter);
+        }
+        if self.auth_locked {
+            self.auth_denials = self.auth_denials.saturating_add(1);
+            self.last_event = SchedAuditEvent::AuthLocked;
+            return Err(SchedError::AuthLocked);
+        }
         if is_zero_key(key) {
-            return Err(self.deny(SchedError::ZeroAuthKey));
+            return Err(self.record_auth_failure(SchedError::ZeroAuthKey));
         }
         if self.key_provisioned {
             return Err(SchedError::KeyAlreadyProvisioned);
         }
         self.auth_key.copy_from_slice(key);
+        self.key_epoch = epoch;
         self.key_provisioned = true;
+        self.consecutive_auth_failures = 0;
         self.last_event = SchedAuditEvent::KeyProvisioned;
         Ok(())
     }
 
     pub fn verify_auth_key(&mut self, candidate: &[u8; AUTH_KEY_LEN]) -> Result<(), SchedError> {
+        if self.auth_locked {
+            self.auth_denials = self.auth_denials.saturating_add(1);
+            self.last_event = SchedAuditEvent::AuthLocked;
+            return Err(SchedError::AuthLocked);
+        }
         if !self.key_provisioned || is_zero_key(&self.auth_key) {
-            return Err(self.deny(SchedError::KeyNotProvisioned));
+            return Err(self.record_auth_failure(SchedError::KeyNotProvisioned));
         }
         if is_zero_key(candidate) {
-            return Err(self.deny(SchedError::ZeroAuthKey));
+            return Err(self.record_auth_failure(SchedError::ZeroAuthKey));
         }
         if !constant_time_eq_32(&self.auth_key, candidate) {
-            return Err(self.deny(SchedError::AuthMismatch));
+            return Err(self.record_auth_failure(SchedError::AuthMismatch));
         }
+        self.record_auth_success();
+        Ok(())
+    }
+
+    pub fn verify_auth_key_at_epoch(
+        &mut self,
+        candidate: &[u8; AUTH_KEY_LEN],
+        expected_epoch: u64,
+    ) -> Result<(), SchedError> {
+        if self.auth_locked {
+            self.auth_denials = self.auth_denials.saturating_add(1);
+            self.last_event = SchedAuditEvent::AuthLocked;
+            return Err(SchedError::AuthLocked);
+        }
+        if !self.key_provisioned || is_zero_key(&self.auth_key) {
+            return Err(self.record_auth_failure(SchedError::KeyNotProvisioned));
+        }
+        if expected_epoch != self.key_epoch {
+            return Err(self.record_auth_failure(SchedError::StaleEpoch));
+        }
+        if is_zero_key(candidate) {
+            return Err(self.record_auth_failure(SchedError::ZeroAuthKey));
+        }
+        if !constant_time_eq_32(&self.auth_key, candidate) {
+            return Err(self.record_auth_failure(SchedError::AuthMismatch));
+        }
+        self.record_auth_success();
         Ok(())
     }
 
@@ -294,12 +379,31 @@ impl DeterministicScheduler {
         current: &[u8; AUTH_KEY_LEN],
         next: &[u8; AUTH_KEY_LEN],
     ) -> Result<(), SchedError> {
-        self.verify_auth_key(current)?;
+        let next_epoch = self.key_epoch.saturating_add(1);
+        self.rotate_auth_key_to_epoch(current, self.key_epoch, next, next_epoch)
+    }
+
+    pub fn rotate_auth_key_to_epoch(
+        &mut self,
+        current: &[u8; AUTH_KEY_LEN],
+        current_epoch: u64,
+        next: &[u8; AUTH_KEY_LEN],
+        next_epoch: u64,
+    ) -> Result<(), SchedError> {
+        self.verify_auth_key_at_epoch(current, current_epoch)?;
+        if next_epoch <= self.key_epoch {
+            return Err(SchedError::StaleEpoch);
+        }
         if is_zero_key(next) {
-            return Err(self.deny(SchedError::ZeroAuthKey));
+            return Err(self.record_auth_failure(SchedError::ZeroAuthKey));
+        }
+        if constant_time_eq_32(&self.auth_key, next) {
+            return Err(SchedError::InvalidParameter);
         }
         scrub_key(&mut self.auth_key);
         self.auth_key.copy_from_slice(next);
+        self.key_epoch = next_epoch;
+        self.consecutive_auth_failures = 0;
         self.last_event = SchedAuditEvent::KeyRotated;
         Ok(())
     }
@@ -550,6 +654,15 @@ impl DeterministicScheduler {
         {
             return Err(SchedError::InvariantViolation);
         }
+        if self.key_provisioned && self.key_epoch == 0 {
+            return Err(SchedError::InvariantViolation);
+        }
+        if !self.key_provisioned && self.key_epoch != 0 {
+            return Err(SchedError::InvariantViolation);
+        }
+        if self.auth_locked && self.consecutive_auth_failures < MAX_AUTH_FAILURES_BEFORE_LOCK {
+            return Err(SchedError::InvariantViolation);
+        }
         let mut running_count = 0usize;
         for i in 0..MAX_SCHED_SLOTS {
             let bit = (self.ready_mask & (1u64 << i)) != 0;
@@ -656,8 +769,11 @@ mod tests {
         assert_eq!(SchedSlotState::Faulted as u8, 4);
         assert_eq!(SchedAuditEvent::None as u8, 0);
         assert_eq!(SchedAuditEvent::KeyRotated as u8, 11);
+        assert_eq!(SchedAuditEvent::AuthLocked as u8, 12);
         assert_eq!(SchedError::InvalidParameter as u8, 1);
         assert_eq!(SchedError::InvariantViolation as u8, 8);
+        assert_eq!(SchedError::AuthLocked as u8, 9);
+        assert_eq!(SchedError::StaleEpoch as u8, 10);
         assert_eq!(core::mem::size_of::<SchedSlot>(), 128);
         assert_eq!(core::mem::align_of::<SchedSlot>(), 128);
     }
@@ -674,6 +790,7 @@ mod tests {
         assert_eq!(s.auth_denials(), 3);
 
         assert_eq!(s.provision_auth_key(&KEY_A), Ok(()));
+        assert_eq!(s.key_epoch(), 1);
         assert_eq!(
             s.provision_auth_key(&KEY_B),
             Err(SchedError::KeyAlreadyProvisioned)
@@ -691,6 +808,7 @@ mod tests {
         assert_eq!(s.auth_denials(), 7);
 
         assert_eq!(s.rotate_auth_key(&KEY_A, &KEY_B), Ok(()));
+        assert_eq!(s.key_epoch(), 2);
         assert_eq!(s.last_event(), SchedAuditEvent::KeyRotated);
         assert_eq!(s.verify_auth_key(&KEY_A), Err(SchedError::AuthMismatch));
         assert_eq!(
@@ -704,6 +822,33 @@ mod tests {
         s.set_test_counters(tick, u64::MAX, cur);
         assert_eq!(s.verify_auth_key(&KEY_A), Err(SchedError::AuthMismatch));
         assert_eq!(s.auth_denials(), u64::MAX);
+        assert_eq!(s.validate_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn test_epoch_verification_and_lockout_threshold() {
+        let mut s = DeterministicScheduler::new(1, 10);
+        assert_eq!(s.provision_auth_key_with_epoch(&KEY_A, 0), Err(SchedError::InvalidParameter));
+        assert_eq!(s.provision_auth_key_with_epoch(&KEY_A, 5), Ok(()));
+        assert_eq!(s.verify_auth_key_at_epoch(&KEY_A, 4), Err(SchedError::StaleEpoch));
+        assert_eq!(s.verify_auth_key_at_epoch(&KEY_A, 5), Ok(()));
+        assert_eq!(
+            s.rotate_auth_key_to_epoch(&KEY_A, 5, &KEY_B, 5),
+            Err(SchedError::StaleEpoch)
+        );
+        assert_eq!(
+            s.rotate_auth_key_to_epoch(&KEY_A, 5, &KEY_A, 6),
+            Err(SchedError::InvalidParameter)
+        );
+        assert_eq!(s.rotate_auth_key_to_epoch(&KEY_A, 5, &KEY_B, 9), Ok(()));
+        assert_eq!(s.key_epoch(), 9);
+
+        for _ in 0..MAX_AUTH_FAILURES_BEFORE_LOCK {
+            let _ = s.verify_auth_key(&KEY_A);
+        }
+        assert!(s.is_auth_locked());
+        assert_eq!(s.last_event(), SchedAuditEvent::AuthLocked);
+        assert_eq!(s.verify_auth_key(&KEY_B), Err(SchedError::AuthLocked));
         assert_eq!(s.validate_invariants(), Ok(()));
     }
 
