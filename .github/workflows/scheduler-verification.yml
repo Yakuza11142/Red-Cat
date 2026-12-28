@@ -484,14 +484,6 @@ jobs:
         with:
           name: scheduler-bootstrap-crate
           path: workspace-bundle
-      - name: Cache Kani toolchain & bundle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.kani
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-          key: kani-v0.69.0-${{ runner.os }}-${{ runner.arch }}
       - shell: bash
         run: |
           set -euo pipefail
@@ -501,13 +493,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v cargo-kani >/dev/null 2>&1; then
-            cargo install --locked kani-verifier
-          fi
+          cargo install --locked kani-verifier
           cargo kani setup
           cd crate
           set +e
-          timeout --foreground -k 10 240 cargo kani --lib --harness "${{ matrix.harness }}" --output-format terse
+          timeout --foreground -k 10 150 cargo kani --lib --harness "${{ matrix.harness }}" --cbmc-args --object-bits 8
           RC=$?
           set -e
           echo "kani_exit_code=$RC"
@@ -603,7 +593,7 @@ jobs:
           cat > certification-dossier/toe-manifest.json <<EOF
           {
             "toe_component": "DeterministicScheduler",
-            "schema_version": "1.13-final",
+            "schema_version": "1.14-final",
             "repository": "${GITHUB_REPOSITORY}",
             "commit_sha": "${GITHUB_SHA}",
             "git_ref": "${GITHUB_REF}",
