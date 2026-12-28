@@ -118,6 +118,66 @@ jobs:
 
               #[kani::proof]
               #[kani::unwind(65)]
+              fn proof_epoch_verification_and_rotation_monotonicity() {
+                  let mut s = DeterministicScheduler::new(2, 16);
+                  let k1 = [0xA5u8; AUTH_KEY_LEN];
+                  let k2 = [0x5Au8; AUTH_KEY_LEN];
+                  let epoch1: u64 = kani::any();
+                  let epoch2: u64 = kani::any();
+                  let stale_epoch: u64 = kani::any();
+                  kani::assume(epoch1 > 0 && epoch2 > epoch1 && stale_epoch != epoch1);
+
+                  if s.provision_auth_key_with_epoch(&k1, epoch1).is_ok() {
+                      assert_eq!(
+                          s.verify_auth_key_at_epoch(&k1, stale_epoch),
+                          Err(SchedError::StaleEpoch)
+                      );
+                      assert_eq!(s.verify_auth_key_at_epoch(&k1, epoch1), Ok(()));
+                      assert_eq!(
+                          s.rotate_auth_key_to_epoch(&k1, epoch1, &k1, epoch2),
+                          Err(SchedError::InvalidParameter)
+                      );
+                      assert_eq!(
+                          s.rotate_auth_key_to_epoch(&k1, epoch1, &k2, epoch1),
+                          Err(SchedError::StaleEpoch)
+                      );
+                      if s.rotate_auth_key_to_epoch(&k1, epoch1, &k2, epoch2).is_ok() {
+                          assert_eq!(s.key_epoch(), epoch2);
+                          assert_eq!(
+                              s.verify_auth_key_at_epoch(&k1, epoch2),
+                              Err(SchedError::AuthMismatch)
+                          );
+                          assert_eq!(s.verify_auth_key_at_epoch(&k2, epoch2), Ok(()));
+                      }
+                  }
+                  assert!(s.validate_invariants().is_ok());
+              }
+
+              #[kani::proof]
+              #[kani::unwind(65)]
+              fn proof_auth_lockout_after_max_failures() {
+                  let mut s = DeterministicScheduler::new(2, 16);
+                  let key = [0xA5u8; AUTH_KEY_LEN];
+                  let wrong = [0x5Au8; AUTH_KEY_LEN];
+                  assert!(s.provision_auth_key(&key).is_ok());
+
+                  let mut i = 0u64;
+                  while i < MAX_AUTH_FAILURES_BEFORE_LOCK {
+                      let _ = s.verify_auth_key(&wrong);
+                      i += 1;
+                  }
+                  assert!(s.is_auth_locked());
+                  assert_eq!(s.last_event(), SchedAuditEvent::AuthLocked);
+                  assert_eq!(s.verify_auth_key(&key), Err(SchedError::AuthLocked));
+                  assert_eq!(
+                      s.verify_auth_key_at_epoch(&key, s.key_epoch()),
+                      Err(SchedError::AuthLocked)
+                  );
+                  assert!(s.validate_invariants().is_ok());
+              }
+
+              #[kani::proof]
+              #[kani::unwind(65)]
               fn proof_slot_auth_transitions_preserve_invariants() {
                   let mut s = DeterministicScheduler::new(2, 16);
                   let key = [0xA5u8; AUTH_KEY_LEN];
@@ -403,6 +463,7 @@ jobs:
             -machine virt,virtualization=on \
             -cpu cortex-a57 \
             -nographic \
+            -no-reboot \
             -kernel target/aarch64-unknown-none/release/qemu_sched_smoke \
             > ../qemu-evidence/qemu-run.log 2>&1
           RC=$?
@@ -454,6 +515,8 @@ jobs:
           - proof_scale_ticks_q16_bounds_and_monotonicity
           - proof_scale_ticks_q16_clamps_above_unit
           - proof_auth_provision_verify_rotate_and_scrub
+          - proof_epoch_verification_and_rotation_monotonicity
+          - proof_auth_lockout_after_max_failures
           - proof_slot_auth_transitions_preserve_invariants
     steps:
       - uses: actions/checkout@v4
@@ -529,10 +592,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --lib --target aarch64-unknown-none --no-default-features --release
-          cargo rustc --lib --target aarch64-unknown-none --no-default-features --release -- --emit=obj || true
-          OBJ_PATH="$(find target/aarch64-unknown-none/release -maxdepth 3 -name '*.o' | head -n 1)"
+          OBJ_PATH="$(find target/aarch64-unknown-none/release -maxdepth 2 -name '*.rlib' ! -name '*.rmeta*' | head -n 1)"
           if [ -z "${OBJ_PATH}" ]; then
-            OBJ_PATH="$(find target/aarch64-unknown-none/release -maxdepth 2 -name '*.rlib' | head -n 1)"
+            OBJ_PATH="$(find target/aarch64-unknown-none/release -maxdepth 3 -name '*.o' ! -name '*.rmeta*' | head -n 1)"
           fi
           test -n "${OBJ_PATH}"
           cp "${OBJ_PATH}" ../isa-audit/scheduler.o
@@ -594,7 +656,7 @@ jobs:
           cat > certification-dossier/toe-manifest.json <<EOF
           {
             "toe_component": "DeterministicScheduler",
-            "schema_version": "1.18-kani-verbose-diag",
+            "schema_version": "1.19-kani-epoch-lockout",
             "repository": "${GITHUB_REPOSITORY}",
             "commit_sha": "${GITHUB_SHA}",
             "git_ref": "${GITHUB_REF}",
@@ -605,9 +667,16 @@ jobs:
               "proof_scale_ticks_q16_bounds_and_monotonicity",
               "proof_scale_ticks_q16_clamps_above_unit",
               "proof_auth_provision_verify_rotate_and_scrub",
+              "proof_epoch_verification_and_rotation_monotonicity",
+              "proof_auth_lockout_after_max_failures",
               "proof_slot_auth_transitions_preserve_invariants"
             ],
-            "certification_status": "evidence-only-requires-accredited-lab-review"
+            "certification_status": "evidence-only-requires-accredited-lab-review",
+            "boundary_notes": {
+              "hardware_root_of_trust": "Keys are still in-memory capability bytes—no TPM/Secure Element/TrustZone sealing or attested provisioning.",
+              "operational_recovery": "No audited out-of-band unlock/recovery path once auth_locked trips.",
+              "system_and_lab_scope": "Interrupt/timer wiring, multi-core/SMP stress, DMA/MMIO boundaries, and accredited lab/compliance review remain outside deterministic.rs."
+            }
           }
           EOF
           test -s certification-dossier/sha256sums.txt
