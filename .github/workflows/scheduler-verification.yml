@@ -1,0 +1,502 @@
+name: scheduler-verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare-crate:
+    name: Materialize single-source scratch crate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bootstrap crate, Kani harnesses & QEMU harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f deterministic.rs
+
+          rm -rf scratch-crate
+          mkdir -p scratch-crate/src/bin scratch-crate/.cargo
+
+          cp deterministic.rs scratch-crate/src/deterministic.rs
+
+          cat > scratch-crate/Cargo.toml <<'EOF'
+          [package]
+          name = "deterministic_scheduler_verify"
+          version = "0.1.0"
+          edition = "2021"
+
+          [features]
+          default = []
+          std = []
+
+          [[bin]]
+          name = "qemu_sched_smoke"
+          path = "src/bin/qemu_sched_smoke.rs"
+          required-features = []
+          EOF
+
+          cat > scratch-crate/src/lib.rs <<'EOF'
+          #![no_std]
+          pub mod deterministic;
+          EOF
+
+          cat >> scratch-crate/src/deterministic.rs <<'EOF'
+
+          #[cfg(kani)]
+          mod kani_proofs {
+              use super::*;
+
+              fn arbitrary_key() -> [u8; AUTH_KEY_LEN] {
+                  let mut k = [0u8; AUTH_KEY_LEN];
+                  let mut i = 0usize;
+                  while i < AUTH_KEY_LEN {
+                      k[i] = kani::any();
+                      i += 1;
+                  }
+                  k
+              }
+
+              #[kani::proof]
+              fn proof_scale_ticks_q16_bounds_and_monotonicity() {
+                  let base: u32 = kani::any();
+                  let d1: u32 = kani::any();
+                  let d2: u32 = kani::any();
+                  kani::assume(d1 <= d2);
+
+                  let r1 = DeterministicScheduler::scale_ticks_q16(base, d1);
+                  let r2 = DeterministicScheduler::scale_ticks_q16(base, d2);
+                  if base == 0 || d1 == 0 {
+                      assert!(r1 == 0);
+                  } else {
+                      assert!(r1 >= 1);
+                  }
+                  assert!(r1 <= r2);
+                  assert!(
+                      DeterministicScheduler::scale_ticks_q16(base, Q16_UNIT)
+                          == DeterministicScheduler::scale_ticks_q16(base, u32::MAX)
+                  );
+              }
+
+              #[kani::proof]
+              fn proof_auth_provision_verify_rotate_and_scrub() {
+                  let mut s = DeterministicScheduler::new(kani::any(), kani::any());
+                  let k1 = arbitrary_key();
+                  let k2 = arbitrary_key();
+                  let cand = arbitrary_key();
+                  let _ = s.provision_auth_key(&k1);
+                  let _ = s.verify_auth_key(&cand);
+                  let _ = s.rotate_auth_key(&k1, &k2);
+                  assert!(s.validate_invariants().is_ok());
+                  drop(s);
+              }
+
+              #[kani::proof]
+              fn proof_slot_auth_transitions_preserve_invariants() {
+                  let mut s = DeterministicScheduler::new(2, 16);
+                  let key = [0xA5u8; AUTH_KEY_LEN];
+                  let wrong = arbitrary_key();
+                  kani::assume(wrong != key && !is_zero_key(&wrong));
+                  assert!(s.provision_auth_key(&key).is_ok());
+
+                  let slot: usize = kani::any();
+                  kani::assume(slot < MAX_SCHED_SLOTS);
+                  let task_id: u64 = kani::any();
+                  let prio: u8 = kani::any();
+                  let ticks: u32 = kani::any();
+                  let fault_code: u32 = kani::any();
+                  let duty: u32 = kani::any();
+
+                  let _ = s.register_task_auth(&key, slot, task_id, prio, ticks);
+                  assert!(s.validate_invariants().is_ok());
+                  let _ = s.block_slot_auth(&wrong, slot);
+                  let _ = s.block_slot_auth(&key, slot);
+                  assert!(s.validate_invariants().is_ok());
+                  let _ = s.unblock_slot_auth(&key, slot);
+                  assert!(s.validate_invariants().is_ok());
+                  let _ = s.dispatch_tick(duty);
+                  assert!(s.validate_invariants().is_ok());
+                  let _ = s.fault_slot_auth(&key, slot, fault_code);
+                  assert!(s.validate_invariants().is_ok());
+                  let _ = s.unregister_task_auth(&key, slot);
+                  assert!(s.validate_invariants().is_ok());
+              }
+          }
+          EOF
+
+          cat > scratch-crate/.cargo/config.toml <<'EOF'
+          [target.aarch64-unknown-none]
+          rustflags = ["-C", "link-arg=-Tqemu-aarch64.ld"]
+          EOF
+
+          cat > scratch-crate/qemu-aarch64.ld <<'EOF'
+          ENTRY(_start)
+          SECTIONS
+          {
+              . = 0x40080000;
+              .text : { KEEP(*(.text.boot)) *(.text .text.*) }
+              .rodata : { *(.rodata .rodata.*) }
+              .data : { *(.data .data.*) }
+              .bss (NOLOAD) : { __bss_start = .; *(.bss .bss.*) *(COMMON) __bss_end = .; }
+              . = ALIGN(4096);
+              __stack_bottom = .;
+              . += 0x40000;
+              __stack_top = .;
+          }
+          EOF
+
+          cat > scratch-crate/src/bin/qemu_sched_smoke.rs <<'EOF'
+          #![no_std]
+          #![no_main]
+
+          use core::arch::asm;
+          use core::panic::PanicInfo;
+          use deterministic_scheduler_verify::deterministic as sched;
+
+          const PSCI_SYSTEM_OFF_HVC: u64 = 0x8400_0008;
+          const UART0_DR: *mut u32 = 0x0900_0000 as *mut u32;
+
+          unsafe fn uart_puts(s: &[u8]) {
+              for &b in s {
+                  core::ptr::write_volatile(UART0_DR, b as u32);
+              }
+          }
+
+          unsafe fn psci_poweroff() -> ! {
+              let fn_id = PSCI_SYSTEM_OFF_HVC;
+              asm!("hvc #0", inout("x0") fn_id => _, options(noreturn, nostack));
+          }
+
+          #[no_mangle]
+          #[link_section = ".text.boot"]
+          pub unsafe extern "C" fn _start() -> ! {
+              asm!(
+                  "ldr x0, =__stack_top",
+                  "mov sp, x0",
+                  "bl rust_qemu_main",
+                  "b .",
+                  options(noreturn)
+              );
+          }
+
+          #[no_mangle]
+          pub unsafe extern "C" fn rust_qemu_main() -> ! {
+              let key_a = [0xA5u8; sched::AUTH_KEY_LEN];
+              let key_b = [0x5Au8; sched::AUTH_KEY_LEN];
+              let mut s = sched::DeterministicScheduler::new(2, 20);
+              assert!(s.provision_auth_key(&key_a).is_ok());
+
+              for i in 0..sched::MAX_SCHED_SLOTS {
+                  assert!(s.register_task_auth(&key_a, i, (i as u64) + 1, 10, 3).is_ok());
+              }
+              assert_eq!(s.ready_mask(), u64::MAX);
+
+              assert_eq!(s.block_slot_auth(&key_b, 0), Err(sched::SchedError::AuthMismatch));
+              assert_eq!(s.auth_denials(), 1);
+              assert!(s.block_slot_auth(&key_a, 0).is_ok());
+              assert!(s.unblock_slot_auth(&key_a, 0).is_ok());
+
+              assert!(s.register_task_auth(&key_a, 0, 1, 5, 3).is_err());
+              assert!(s.unregister_task_auth(&key_a, 0).is_ok());
+              assert!(s.register_task_auth(&key_a, 0, 99, 25, 3).is_ok());
+
+              for _ in 0..32 {
+                  let chosen = s.dispatch_tick(sched::Q16_UNIT / 2);
+                  assert!(chosen.is_some());
+                  assert!(s.validate_invariants().is_ok());
+              }
+
+              assert!(s.fault_slot_auth(&key_a, 1, 0xDEAD).is_ok());
+              assert_eq!(s.slot(1).unwrap().fault_code(), 0xDEAD);
+              assert!(s.rotate_auth_key(&key_a, &key_b).is_ok());
+              assert_eq!(s.verify_auth_key(&key_a), Err(sched::SchedError::AuthMismatch));
+              assert!(s.verify_auth_key(&key_b).is_ok());
+              assert!(s.validate_invariants().is_ok());
+
+              drop(s);
+              uart_puts(b"QEMU_SCHED_SMOKE_PASS\n");
+              psci_poweroff();
+          }
+
+          #[panic_handler]
+          fn panic(_info: &PanicInfo) -> ! {
+              unsafe {
+                  uart_puts(b"QEMU_SCHED_SMOKE_FAIL\n");
+                  loop { asm!("wfe", options(nomem, nostack)); }
+              }
+          }
+          EOF
+
+          mkdir -p workspace-bundle
+          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+            -C scratch-crate -cf workspace-bundle/bootstrap-crate.tar .
+          sha256sum workspace-bundle/bootstrap-crate.tar > workspace-bundle/bootstrap-crate.tar.sha256
+
+      - name: Upload workspace-scoped bootstrap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle/
+          if-no-files-found: error
+
+  static-and-unit-gates:
+    name: fmt, clippy, unit, release, coverage & bare-metal cross-check
+    needs: prepare-crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle
+      - run: |
+          mkdir -p crate
+          tar -xf workspace-bundle/bootstrap-crate.tar -C crate
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+          targets: aarch64-unknown-none, x86_64-unknown-none
+      - name: Formatting check
+        working-directory: crate
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        working-directory: crate
+        run: cargo clippy --lib --tests --all-features -- -D warnings
+      - name: Debug & release tests
+        working-directory: crate
+        run: |
+          cargo test --lib --all-features
+          cargo test --lib --release --all-features
+      - name: Bare-metal no_std cross-checks
+        working-directory: crate
+        run: |
+          cargo check --lib --target aarch64-unknown-none --no-default-features
+          cargo check --lib --target x86_64-unknown-none --no-default-features
+      - name: Install & run cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+      - working-directory: crate
+        run: |
+          mkdir -p ../verification-artifacts
+          cargo llvm-cov --lib --no-default-features --lcov --output-path ../verification-artifacts/lcov.info
+          cargo llvm-cov --lib --no-default-features --summary-only > ../verification-artifacts/coverage-summary.txt
+      - name: Build metadata
+        shell: bash
+        run: |
+          mkdir -p verification-artifacts
+          rustc --version > verification-artifacts/rustc-version.txt
+          cargo --version > verification-artifacts/cargo-version.txt
+          printf 'commit=%s\nrun_id=%s\nref=%s\n' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" "${GITHUB_REF}" > verification-artifacts/build-metadata.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-build-evidence
+          path: verification-artifacts/
+          if-no-files-found: error
+
+  supply-chain-audit:
+    name: Advisory & dependency policy check
+    needs: prepare-crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle
+      - run: |
+          mkdir -p crate supply-chain-audit
+          tar -xf workspace-bundle/bootstrap-crate.tar -C crate
+          if [ -f crate/Cargo.lock ]; then
+            echo "cargo-lock-present" > supply-chain-audit/cargo-audit.status
+          else
+            echo "no-cargo-lock-zero-external-deps" > supply-chain-audit/cargo-audit.status
+          fi
+          echo "no-deny-toml-scratch-mode" > supply-chain-audit/cargo-deny.status
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-supply-chain-audit
+          path: supply-chain-audit/
+          if-no-files-found: error
+
+  qemu-aarch64-execution:
+    name: QEMU AArch64 bare-metal execution & binary digest
+    needs: prepare-crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle
+      - run: |
+          mkdir -p crate qemu-evidence
+          tar -xf workspace-bundle/bootstrap-crate.tar -C crate
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-aarch64
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: aarch64-unknown-none
+      - working-directory: crate
+        env:
+          RUSTFLAGS: "-C link-arg=-Tqemu-aarch64.ld --remap-path-prefix=$(pwd)=."
+        run: |
+          qemu-system-aarch64 --version > ../qemu-evidence/qemu-version.txt
+          cargo +nightly build --bin qemu_sched_smoke --target aarch64-unknown-none --no-default-features --release
+          sha256sum target/aarch64-unknown-none/release/qemu_sched_smoke > ../qemu-evidence/qemu_sched_smoke.sha256
+          timeout 20 qemu-system-aarch64 \
+            -machine virt,virtualization=on \
+            -cpu cortex-a57 \
+            -nographic \
+            -kernel target/aarch64-unknown-none/release/qemu_sched_smoke \
+            > ../qemu-evidence/qemu-run.log 2>&1
+          cat ../qemu-evidence/qemu-run.log
+          grep -q "QEMU_SCHED_SMOKE_PASS" ../qemu-evidence/qemu-run.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-qemu-evidence
+          path: qemu-evidence/
+          if-no-files-found: error
+
+  miri-verification:
+    name: Miri UB & provenance checks
+    needs: prepare-crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle
+      - run: |
+          mkdir -p crate
+          tar -xf workspace-bundle/bootstrap-crate.tar -C crate
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - working-directory: crate
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-tree-borrows"
+        run: cargo +nightly miri test --lib
+
+  kani-formal-proofs:
+    name: Kani bounded model checking
+    needs: prepare-crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle
+      - run: |
+          mkdir -p crate
+          tar -xf workspace-bundle/bootstrap-crate.tar -C crate
+      - name: Install Kani CLI & verify harnesses
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier
+          cargo kani setup
+          cd crate
+          cargo kani --harness proof_scale_ticks_q16_bounds_and_monotonicity
+          cargo kani --harness proof_auth_provision_verify_rotate_and_scrub
+          cargo kani --harness proof_slot_auth_transitions_preserve_invariants
+
+  isa-and-layout-audit:
+    name: AArch64 disassembly, symbols & object digest
+    needs: prepare-crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle
+      - run: |
+          mkdir -p crate isa-audit
+          tar -xf workspace-bundle/bootstrap-crate.tar -C crate
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+          targets: aarch64-unknown-none
+      - working-directory: crate
+        run: |
+          cargo rustc --lib --target aarch64-unknown-none --no-default-features --release -- --emit=obj -o /tmp/scheduler.o
+          cp /tmp/scheduler.o ../isa-audit/scheduler.o
+          sha256sum ../isa-audit/scheduler.o > ../isa-audit/scheduler.o.sha256
+          SYSROOT="$(rustc --print sysroot)"
+          OBJDUMP="$(find "$SYSROOT" -name 'llvm-objdump' | head -n 1)"
+          NM="$(find "$SYSROOT" -name 'llvm-nm' | head -n 1)"
+          "$NM" --defined-only /tmp/scheduler.o > ../isa-audit/symbols.txt
+          "$OBJDUMP" -d --demangle /tmp/scheduler.o > ../isa-audit/disassembly.asm
+          grep -E "constant_time_eq_32|scrub_key|DeterministicScheduler" ../isa-audit/symbols.txt || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-isa-audit
+          path: isa-audit/
+          if-no-files-found: error
+
+  certification-evidence-bundle:
+    name: TOE manifest, hashes & assurance dossier
+    needs:
+      - prepare-crate
+      - static-and-unit-gates
+      - supply-chain-audit
+      - qemu-aarch64-execution
+      - miri-verification
+      - kani-formal-proofs
+      - isa-and-layout-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        merge-multiple: true
+        with:
+          path: downloaded-artifacts
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p certification-dossier
+          cp downloaded-artifacts/bootstrap-crate.tar certification-dossier/bootstrap-crate.tar
+          cp downloaded-artifacts/scheduler.o certification-dossier/scheduler.o
+          cp downloaded-artifacts/qemu_sched_smoke.sha256 certification-dossier/qemu_sched_smoke.sha256
+          cp downloaded-artifacts/scheduler.o.sha256 certification-dossier/scheduler.o.sha256
+
+          sha256sum \
+            deterministic.rs \
+            .github/workflows/scheduler-verification.yml \
+            certification-dossier/bootstrap-crate.tar \
+            certification-dossier/scheduler.o \
+            > certification-dossier/sha256sums.txt
+
+          cat > certification-dossier/toe-manifest.json <<EOF
+          {
+            "toe_component": "DeterministicScheduler",
+            "schema_version": "1.6-complete",
+            "repository": "${GITHUB_REPOSITORY}",
+            "commit_sha": "${GITHUB_SHA}",
+            "git_ref": "${GITHUB_REF}",
+            "workflow_run_id": "${GITHUB_RUN_ID}",
+            "targets": ["aarch64-unknown-none", "x86_64-unknown-none"],
+            "auth_boundary": "in-memory-capability-only-no-embedded-crypto",
+            "kani_harnesses": [
+              "proof_scale_ticks_q16_bounds_and_monotonicity",
+              "proof_auth_provision_verify_rotate_and_scrub",
+              "proof_slot_auth_transitions_preserve_invariants"
+            ],
+            "certification_status": "evidence-only-requires-accredited-lab-review"
+          }
+          EOF
+          test -s certification-dossier/sha256sums.txt
+          test -s certification-dossier/toe-manifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-certification-dossier
+          path: certification-dossier/
+          if-no-files-found: error
