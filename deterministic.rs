@@ -562,7 +562,7 @@ impl DeterministicScheduler {
         let base_cur = self.cursor % MAX_SCHED_SLOTS;
 
         while mask != 0 {
-            let bit = mask.isolate_lowest_one();
+            let bit = mask & mask.wrapping_neg();
             let idx = bit.trailing_zeros() as usize;
             mask ^= bit;
 
@@ -592,7 +592,7 @@ impl DeterministicScheduler {
 
         let mut age_mask = self.ready_mask;
         while age_mask != 0 {
-            let bit = age_mask.isolate_lowest_one();
+            let bit = age_mask & age_mask.wrapping_neg();
             let idx = bit.trailing_zeros() as usize;
             age_mask ^= bit;
 
@@ -867,6 +867,48 @@ mod tests {
         assert!(s.is_auth_locked());
         assert_eq!(s.last_event(), SchedAuditEvent::AuthLocked);
         assert_eq!(s.verify_auth_key(&KEY_B), Err(SchedError::AuthLocked));
+        assert_eq!(
+            s.verify_auth_key_at_epoch(&KEY_B, 9),
+            Err(SchedError::AuthLocked)
+        );
+        assert_eq!(
+            s.provision_auth_key_with_epoch(&KEY_A, 10),
+            Err(SchedError::AuthLocked)
+        );
+        assert_eq!(s.validate_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn test_auth_failure_counter_resets_on_success_before_lockout() {
+        let mut s = make_sched(2, 20);
+        for _ in 0..(MAX_AUTH_FAILURES_BEFORE_LOCK - 1) {
+            assert_eq!(s.verify_auth_key(&KEY_B), Err(SchedError::AuthMismatch));
+        }
+        assert!(!s.is_auth_locked());
+        assert_eq!(
+            s.consecutive_auth_failures(),
+            MAX_AUTH_FAILURES_BEFORE_LOCK - 1
+        );
+
+        assert_eq!(s.verify_auth_key(&KEY_A), Ok(()));
+        assert_eq!(s.consecutive_auth_failures(), 0);
+        assert!(!s.is_auth_locked());
+        assert_eq!(s.validate_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn test_rotate_to_epoch_rejects_stale_and_zero_keys() {
+        let mut s = DeterministicScheduler::new(2, 20);
+        assert_eq!(s.provision_auth_key_with_epoch(&KEY_A, 3), Ok(()));
+        assert_eq!(
+            s.rotate_auth_key_to_epoch(&KEY_A, 2, &KEY_B, 4),
+            Err(SchedError::StaleEpoch)
+        );
+        assert_eq!(
+            s.rotate_auth_key_to_epoch(&KEY_A, 3, &ZERO_KEY, 4),
+            Err(SchedError::ZeroAuthKey)
+        );
+        assert_eq!(s.key_epoch(), 3);
         assert_eq!(s.validate_invariants(), Ok(()));
     }
 
