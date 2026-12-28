@@ -6,6 +6,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -257,7 +260,9 @@ jobs:
         with:
           name: scheduler-bootstrap-crate
           path: workspace-bundle
-      - run: |
+      - shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p crate
           tar -xf workspace-bundle/bootstrap-crate.tar -C crate
       - uses: dtolnay/rust-toolchain@stable
@@ -280,16 +285,20 @@ jobs:
         run: |
           cargo check --lib --target aarch64-unknown-none --no-default-features
           cargo check --lib --target x86_64-unknown-none --no-default-features
-      - name: Install & run cargo-llvm-cov
+      - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
-      - working-directory: crate
+      - name: Generate coverage artifacts
+        working-directory: crate
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p ../verification-artifacts
           cargo llvm-cov --lib --no-default-features --lcov --output-path ../verification-artifacts/lcov.info
           cargo llvm-cov --lib --no-default-features --summary-only > ../verification-artifacts/coverage-summary.txt
       - name: Build metadata
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p verification-artifacts
           rustc --version > verification-artifacts/rustc-version.txt
           cargo --version > verification-artifacts/cargo-version.txt
@@ -310,7 +319,9 @@ jobs:
         with:
           name: scheduler-bootstrap-crate
           path: workspace-bundle
-      - run: |
+      - shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p crate supply-chain-audit
           tar -xf workspace-bundle/bootstrap-crate.tar -C crate
           if [ -f crate/Cargo.lock ]; then
@@ -335,19 +346,23 @@ jobs:
         with:
           name: scheduler-bootstrap-crate
           path: workspace-bundle
-      - run: |
+      - shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p crate qemu-evidence
           tar -xf workspace-bundle/bootstrap-crate.tar -C crate
           sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-aarch64
       - uses: dtolnay/rust-toolchain@nightly
         with:
           targets: aarch64-unknown-none
-      - working-directory: crate
-        env:
-          RUSTFLAGS: "-C link-arg=-Tqemu-aarch64.ld --remap-path-prefix=$(pwd)=."
+      - name: Build, digest, and run QEMU smoke test
+        working-directory: crate
+        shell: bash
         run: |
+          set -euo pipefail
           qemu-system-aarch64 --version > ../qemu-evidence/qemu-version.txt
-          cargo +nightly build --bin qemu_sched_smoke --target aarch64-unknown-none --no-default-features --release
+          RUSTFLAGS="-C link-arg=-Tqemu-aarch64.ld --remap-path-prefix=$(pwd)=." \
+            cargo +nightly build --bin qemu_sched_smoke --target aarch64-unknown-none --no-default-features --release
           sha256sum target/aarch64-unknown-none/release/qemu_sched_smoke > ../qemu-evidence/qemu_sched_smoke.sha256
           timeout 20 qemu-system-aarch64 \
             -machine virt,virtualization=on \
@@ -373,16 +388,20 @@ jobs:
         with:
           name: scheduler-bootstrap-crate
           path: workspace-bundle
-      - run: |
+      - shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p crate
           tar -xf workspace-bundle/bootstrap-crate.tar -C crate
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - working-directory: crate
-        env:
-          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-tree-borrows"
-        run: cargo +nightly miri test --lib
+      - name: Run Miri
+        working-directory: crate
+        shell: bash
+        run: |
+          set -euo pipefail
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib
 
   kani-formal-proofs:
     name: Kani bounded model checking
@@ -394,7 +413,9 @@ jobs:
         with:
           name: scheduler-bootstrap-crate
           path: workspace-bundle
-      - run: |
+      - shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p crate
           tar -xf workspace-bundle/bootstrap-crate.tar -C crate
       - name: Install Kani CLI & verify harnesses
@@ -418,15 +439,20 @@ jobs:
         with:
           name: scheduler-bootstrap-crate
           path: workspace-bundle
-      - run: |
+      - shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p crate isa-audit
           tar -xf workspace-bundle/bootstrap-crate.tar -C crate
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
           targets: aarch64-unknown-none
-      - working-directory: crate
+      - name: Emit AArch64 object, symbols, and disassembly
+        working-directory: crate
+        shell: bash
         run: |
+          set -euo pipefail
           cargo rustc --lib --target aarch64-unknown-none --no-default-features --release -- --emit=obj -o /tmp/scheduler.o
           cp /tmp/scheduler.o ../isa-audit/scheduler.o
           sha256sum ../isa-audit/scheduler.o > ../isa-audit/scheduler.o.sha256
@@ -456,17 +482,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        merge-multiple: true
         with:
-          path: downloaded-artifacts
-      - shell: bash
+          name: scheduler-bootstrap-crate
+          path: downloaded-artifacts/bootstrap
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-qemu-evidence
+          path: downloaded-artifacts/qemu
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-isa-audit
+          path: downloaded-artifacts/isa
+      - name: Assemble dossier & verify SHA-256 digests
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p certification-dossier
-          cp downloaded-artifacts/bootstrap-crate.tar certification-dossier/bootstrap-crate.tar
-          cp downloaded-artifacts/scheduler.o certification-dossier/scheduler.o
-          cp downloaded-artifacts/qemu_sched_smoke.sha256 certification-dossier/qemu_sched_smoke.sha256
-          cp downloaded-artifacts/scheduler.o.sha256 certification-dossier/scheduler.o.sha256
+          cp downloaded-artifacts/bootstrap/bootstrap-crate.tar certification-dossier/bootstrap-crate.tar
+          cp downloaded-artifacts/isa/scheduler.o certification-dossier/scheduler.o
+          cp downloaded-artifacts/qemu/qemu_sched_smoke.sha256 certification-dossier/qemu_sched_smoke.sha256
+          cp downloaded-artifacts/isa/scheduler.o.sha256 certification-dossier/scheduler.o.sha256
 
           sha256sum \
             deterministic.rs \
@@ -478,7 +513,7 @@ jobs:
           cat > certification-dossier/toe-manifest.json <<EOF
           {
             "toe_component": "DeterministicScheduler",
-            "schema_version": "1.6-complete",
+            "schema_version": "1.7-parsable",
             "repository": "${GITHUB_REPOSITORY}",
             "commit_sha": "${GITHUB_SHA}",
             "git_ref": "${GITHUB_REF}",
