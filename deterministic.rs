@@ -1,5 +1,5 @@
 use core::ptr::write_volatile;
-use core::sync::atomic::{Ordering, compiler_fence};
+use core::sync::atomic::{compiler_fence, Ordering};
 
 pub const MAX_SCHED_SLOTS: usize = 64;
 pub const AUTH_KEY_LEN: usize = 32;
@@ -250,7 +250,11 @@ impl DeterministicScheduler {
         } else {
             rounded as u32
         };
-        if scaled == 0 { 1 } else { scaled }
+        if scaled == 0 {
+            1
+        } else {
+            scaled
+        }
     }
 
     fn deny(&mut self, error: SchedError) -> SchedError {
@@ -442,7 +446,7 @@ impl DeterministicScheduler {
         let base_cur = self.cursor % MAX_SCHED_SLOTS;
 
         while mask != 0 {
-            let bit = mask & mask.wrapping_neg();
+            let bit = mask.isolate_lowest_one();
             let idx = bit.trailing_zeros() as usize;
             mask ^= bit;
 
@@ -472,7 +476,7 @@ impl DeterministicScheduler {
 
         let mut age_mask = self.ready_mask;
         while age_mask != 0 {
-            let bit = age_mask & age_mask.wrapping_neg();
+            let bit = age_mask.isolate_lowest_one();
             let idx = bit.trailing_zeros() as usize;
             age_mask ^= bit;
 
@@ -736,11 +740,13 @@ mod tests {
         let mut s = DeterministicScheduler::new(1, 10);
         assert_eq!(s.provision_auth_key(&buf), Ok(()));
         buf = ZERO_KEY;
+        core::hint::black_box(&buf);
         assert_eq!(s.verify_auth_key(&KEY_A), Ok(()));
 
         let mut next_buf = KEY_B;
         assert_eq!(s.rotate_auth_key(&KEY_A, &next_buf), Ok(()));
         next_buf = [0xFF; AUTH_KEY_LEN];
+        core::hint::black_box(&next_buf);
         assert_eq!(s.verify_auth_key(&KEY_B), Ok(()));
         assert_eq!(s.validate_invariants(), Ok(()));
     }
