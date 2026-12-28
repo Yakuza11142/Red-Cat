@@ -499,8 +499,8 @@ jobs:
           cargo kani setup
           cd crate
           set +e
-          stdbuf -oL -eL timeout --foreground -k 10 90 \
-            cargo kani --lib --harness "${{ matrix.harness }}" --output-format terse
+          stdbuf -oL -eL timeout --foreground -k 10 120 \
+            cargo kani --lib --harness "${{ matrix.harness }}"
           RC=$?
           set -e
           echo "kani_exit_code=$RC"
@@ -596,7 +596,7 @@ jobs:
           cat > certification-dossier/toe-manifest.json <<EOF
           {
             "toe_component": "DeterministicScheduler",
-            "schema_version": "1.17-kani-unpack-fixed",
+            "schema_version": "1.18-kani-verbose-diag",
             "repository": "${GITHUB_REPOSITORY}",
             "commit_sha": "${GITHUB_SHA}",
             "git_ref": "${GITHUB_REF}",
