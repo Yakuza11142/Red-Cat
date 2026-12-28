@@ -485,6 +485,12 @@ jobs:
         with:
           name: scheduler-bootstrap-crate
           path: workspace-bundle
+      - name: Unpack bootstrap crate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p crate
+          tar -xf workspace-bundle/bootstrap-crate.tar -C crate
       - name: Install Kani CLI & verify harness
         shell: bash
         run: |
@@ -590,7 +596,7 @@ jobs:
           cat > certification-dossier/toe-manifest.json <<EOF
           {
             "toe_component": "DeterministicScheduler",
-            "schema_version": "1.16-poc-dossier-ready",
+            "schema_version": "1.17-kani-unpack-fixed",
             "repository": "${GITHUB_REPOSITORY}",
             "commit_sha": "${GITHUB_SHA}",
             "git_ref": "${GITHUB_REF}",
