@@ -212,6 +212,10 @@ jobs:
               asm!("hvc #0", in("x0") fn_id, options(noreturn, nostack));
           }
 
+          /// Bare-metal AArch64 entry point.
+          ///
+          /// # Safety
+          /// Must only be invoked by hardware or firmware with a valid stack pointer setup.
           #[no_mangle]
           #[link_section = ".text.boot"]
           pub unsafe extern "C" fn _start() -> ! {
@@ -224,6 +228,10 @@ jobs:
               );
           }
 
+          /// Bare-metal scheduler smoke test entry.
+          ///
+          /// # Safety
+          /// Assumes MMIO UART0 and PSCI HVC are mapped in the QEMU virt address space.
           #[no_mangle]
           pub unsafe extern "C" fn rust_qemu_main() -> ! {
               let key_a = [0xA5u8; sched::AUTH_KEY_LEN];
@@ -420,7 +428,6 @@ jobs:
             -machine virt,virtualization=on \
             -cpu cortex-a57 \
             -nographic \
-            -no-acpi \
             -kernel target/aarch64-unknown-none/release/qemu_sched_smoke \
             > ../qemu-evidence/qemu-run.log 2>&1
           RC=$?
@@ -489,7 +496,7 @@ jobs:
           cargo install --locked kani-verifier
           cargo kani setup
           cd crate
-          timeout --foreground -k 10 180 cargo kani --lib --harness "${{ matrix.harness }}" --unwind 2 --no-unwinding-assertions
+          timeout --foreground -k 10 180 cargo kani --lib --harness "${{ matrix.harness }}" --unwind 2 --no-unwinding-checks
 
   isa-and-layout-audit:
     name: AArch64 disassembly, symbols & object digest
@@ -581,7 +588,7 @@ jobs:
           cat > certification-dossier/toe-manifest.json <<EOF
           {
             "toe_component": "DeterministicScheduler",
-            "schema_version": "1.11-final",
+            "schema_version": "1.12-final",
             "repository": "${GITHUB_REPOSITORY}",
             "commit_sha": "${GITHUB_SHA}",
             "git_ref": "${GITHUB_REF}",
