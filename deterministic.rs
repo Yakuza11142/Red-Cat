@@ -1,3 +1,15 @@
+//! Deterministic bare-metal scheduler prototype with epoch-bound capability
+//! authentication, fail-closed lockout, Q16 pacing, and volatile key scrubbing.
+//!
+//! Boundary & Assurance Scope:
+//! - Hardware root of trust: Keys are still in-memory capability bytes—no
+//!   TPM/Secure Element/TrustZone sealing or attested provisioning.
+//! - Operational recovery: No audited out-of-band unlock/recovery path once
+//!   `auth_locked` trips.
+//! - System & lab scope: Interrupt/timer wiring, multi-core/SMP stress,
+//!   DMA/MMIO boundaries, and accredited lab/compliance review remain outside
+//!   `deterministic.rs`.
+
 use core::ptr::write_volatile;
 use core::sync::atomic::{compiler_fence, Ordering};
 
@@ -828,9 +840,15 @@ mod tests {
     #[test]
     fn test_epoch_verification_and_lockout_threshold() {
         let mut s = DeterministicScheduler::new(1, 10);
-        assert_eq!(s.provision_auth_key_with_epoch(&KEY_A, 0), Err(SchedError::InvalidParameter));
+        assert_eq!(
+            s.provision_auth_key_with_epoch(&KEY_A, 0),
+            Err(SchedError::InvalidParameter)
+        );
         assert_eq!(s.provision_auth_key_with_epoch(&KEY_A, 5), Ok(()));
-        assert_eq!(s.verify_auth_key_at_epoch(&KEY_A, 4), Err(SchedError::StaleEpoch));
+        assert_eq!(
+            s.verify_auth_key_at_epoch(&KEY_A, 4),
+            Err(SchedError::StaleEpoch)
+        );
         assert_eq!(s.verify_auth_key_at_epoch(&KEY_A, 5), Ok(()));
         assert_eq!(
             s.rotate_auth_key_to_epoch(&KEY_A, 5, &KEY_B, 5),
