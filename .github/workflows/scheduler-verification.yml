@@ -472,6 +472,7 @@ jobs:
         with:
           path: |
             ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
             ~/.kani
             ~/.rustup/toolchains
           key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}
@@ -489,6 +490,7 @@ jobs:
           set +e
           stdbuf -oL -eL timeout --foreground -k 10 300 \
             cargo kani --lib --harness "${{ matrix.harness }}" \
+              -Z unstable-options \
               --cbmc-args --unwinding-assertions --object-bits 12 \
             | tee "../kani-${{ matrix.harness }}.log"
           RC=${PIPESTATUS[0]}
