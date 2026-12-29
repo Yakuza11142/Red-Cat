@@ -1,12 +1,11 @@
-#![no_std]
-#![cfg_attr(not(test), no_main)]
+#![cfg_attr(not(feature = "std"), no_std)]
 
-//! Final architecture-agnostic `#![no_std]` bare-metal deterministic scheduler,
-//! boot core, SMP bring-up, and preemptive trap/context engine.
+//! Architecture-agnostic `#![no_std]` deterministic scheduler, epoch-bound
+//! capability auth/lockout state machine, SMP bring-up, and trap/context engine.
 //!
-//! Link with `linker.ld` providing `__stack_top`, `__bss_start`, and `__bss_end`.
+//! Designed to compile both as a standalone crate root and as `crate::deterministic`
+//! under `rustc`, `clippy -D warnings`, `miri`, `cargo-kani`, and QEMU `aarch64`.
 
-use core::arch::naked_asm;
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
 use core::ptr::{read_volatile, write_volatile, NonNull};
@@ -20,21 +19,18 @@ pub const AUTH_KEY_LEN: usize = 32;
 pub const SEALED_KEY_LEN: usize = 64;
 pub const CACHE_LINE_BYTES: usize = 128;
 pub const Q16_UNIT: u32 = 65_536;
+pub const Q16_HALF: u32 = 32_768;
 pub const CORE_STACK_BYTES: usize = 16 * 1024;
 pub const PSCI_CPU_ON_64: u64 = 0xC400_0003;
+pub const MAX_AUTH_FAILURES_BEFORE_LOCK: u64 = 16;
 
 const _: () = assert!(MAX_SCHED_SLOTS == 64);
 
+#[cfg(all(not(test), not(feature = "std"), target_os = "none"))]
 unsafe extern "C" {
     static __stack_top: u8;
     static mut __bss_start: u8;
     static mut __bss_end: u8;
-}
-
-#[cfg(not(test))]
-#[panic_handler]
-fn bare_metal_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    arch_hooks::halt_forever();
 }
 
 #[inline(always)]
@@ -43,8 +39,13 @@ const fn lowest_bit(mask: u64) -> u64 {
     mask & mask.wrapping_neg()
 }
 
+#[inline(always)]
+pub fn halt_forever() -> ! {
+    arch_hooks::halt_forever()
+}
+
 // ---------------------------------------------------------------------------
-// 1. Architecture-Agnostic Hook Layer (Portability Boundary)
+// 1. Architecture-Agnostic Hook Layer
 // ---------------------------------------------------------------------------
 
 pub type CoreIdFn = extern "C" fn() -> u32;
@@ -80,11 +81,17 @@ impl ArchHooks {
 
 static CORE_ID_MODE: AtomicU64 = AtomicU64::new(1);
 static CUSTOM_CORE_ID_FN: AtomicUsize = AtomicUsize::new(0);
-static TIMER_REARM_FN: AtomicUsize = AtomicUsize::new(arch_hooks::default_timer_rearm as usize);
-static SMP_WAKE_FN: AtomicUsize = AtomicUsize::new(arch_hooks::default_smp_wake as usize);
-static STACK_INIT_FN: AtomicUsize = AtomicUsize::new(arch_hooks::default_stack_init as usize);
-
+static TIMER_REARM_FN: AtomicUsize = AtomicUsize::new(0);
+static SMP_WAKE_FN: AtomicUsize = AtomicUsize::new(0);
+static STACK_INIT_FN: AtomicUsize = AtomicUsize::new(0);
+static HOOKS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static BSS_READY: AtomicBool = AtomicBool::new(false);
+
+fn ensure_default_hooks_installed() {
+    if !HOOKS_INITIALIZED.load(Ordering::Acquire) {
+        install_arch_hooks(ArchHooks::default_for_target());
+    }
+}
 
 pub fn install_arch_hooks(hooks: ArchHooks) {
     match hooks.core_id {
@@ -104,6 +111,36 @@ pub fn install_arch_hooks(hooks: ArchHooks) {
     TIMER_REARM_FN.store(hooks.timer_rearm.map_or(0, |f| f as usize), Ordering::Release);
     SMP_WAKE_FN.store(hooks.smp_wake.map_or(0, |f| f as usize), Ordering::Release);
     STACK_INIT_FN.store(hooks.stack_init.map_or(0, |f| f as usize), Ordering::Release);
+    HOOKS_INITIALIZED.store(true, Ordering::Release);
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SchedSlotState {
+    Idle = 0,
+    Ready = 1,
+    Running = 2,
+    Blocked = 3,
+    Faulted = 4,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SchedAuditEvent {
+    None = 0,
+    KeyProvisioned = 1,
+    AuthDenied = 2,
+    TaskRegistered = 3,
+    TaskDispatched = 4,
+    ThermalPaced = 5,
+    ThermalHold = 6,
+    TaskBlocked = 7,
+    TaskUnblocked = 8,
+    TaskRemoved = 9,
+    SlotFault = 10,
+    KeyRotated = 11,
+    AuthLocked = 12,
+    QuantumReloaded = 13,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -111,15 +148,20 @@ pub fn install_arch_hooks(hooks: ArchHooks) {
 pub enum SchedError {
     InvalidParameter = 1,
     ZeroAuthKey = 2,
+    KeyAlreadyProvisioned = 3,
+    KeyNotProvisioned = 4,
+    AuthMismatch = 5,
+    InvalidSlotState = 6,
     SlotOccupied = 7,
     InvariantViolation = 8,
+    AuthLocked = 9,
+    StaleEpoch = 10,
     HardwareProfileInvalid = 13,
     RegionOverlap = 15,
     NotInitialized = 16,
     UnverifiedSocMmio = 17,
     CoreIdProviderMissing = 18,
     RotBackendFailed = 19,
-    SmpWakeFailed = 20,
 }
 
 pub fn resolve_core_id() -> Result<u32, SchedError> {
@@ -149,19 +191,30 @@ mod arch_hooks {
     #[inline(always)]
     pub fn halt_forever() -> ! {
         loop {
-            #[cfg(target_arch = "aarch64")]
-            unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
-            #[cfg(target_arch = "arm")]
-            unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
-            #[cfg(target_arch = "x86_64")]
-            unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); }
-            #[cfg(target_arch = "riscv64")]
-            unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
-            #[cfg(not(any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "x86_64",
-                target_arch = "riscv64"
+            #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+            unsafe {
+                core::arch::asm!("wfi", options(nomem, nostack));
+            }
+            #[cfg(all(target_arch = "arm", target_os = "none"))]
+            unsafe {
+                core::arch::asm!("wfi", options(nomem, nostack));
+            }
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            unsafe {
+                core::arch::asm!("cli; hlt", options(nomem, nostack));
+            }
+            #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+            unsafe {
+                core::arch::asm!("wfi", options(nomem, nostack));
+            }
+            #[cfg(not(all(
+                target_os = "none",
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "x86_64",
+                    target_arch = "riscv64"
+                )
             )))]
             core::hint::spin_loop();
         }
@@ -169,35 +222,50 @@ mod arch_hooks {
 
     #[inline(always)]
     pub unsafe fn mask_irqs() -> usize {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         {
             let saved: usize;
-            core::arch::asm!("mrs {s}, daif", "msr daifset, #0xf", "isb", s = out(reg) saved, options(nomem, nostack));
+            core::arch::asm!(
+                "mrs {s}, daif",
+                "msr daifset, #0xf",
+                "isb",
+                s = out(reg) saved,
+                options(nomem, nostack)
+            );
             saved
         }
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
         {
             let saved: usize;
-            core::arch::asm!("mrs {s}, primask", "cpsid i", "isb", s = out(reg) saved, options(nomem, nostack));
+            core::arch::asm!(
+                "mrs {s}, primask",
+                "cpsid i",
+                "isb",
+                s = out(reg) saved,
+                options(nomem, nostack)
+            );
             saved
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
             let flags: usize;
             core::arch::asm!("pushfq; pop {f}; cli", f = out(reg) flags, options(nomem));
             flags
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
         {
             let status: usize;
             core::arch::asm!("csrrc {s}, sstatus, 2", s = out(reg) status, options(nomem, nostack));
             status
         }
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "x86_64",
-            target_arch = "riscv64"
+        #[cfg(not(all(
+            target_os = "none",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "riscv64"
+            )
         )))]
         {
             compiler_fence(Ordering::SeqCst);
@@ -210,25 +278,28 @@ mod arch_hooks {
         if !was_enabled {
             return;
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         core::arch::asm!("msr daif, {s}", "isb", s = in(reg) saved, options(nomem, nostack));
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
         core::arch::asm!("msr primask, {s}", "isb", s = in(reg) saved, options(nomem, nostack));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
             let _ = saved;
             core::arch::asm!("sti", options(nomem, nostack));
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
         {
             let _ = saved;
             core::arch::asm!("csrrs zero, sstatus, 2", options(nomem, nostack));
         }
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "x86_64",
-            target_arch = "riscv64"
+        #[cfg(not(all(
+            target_os = "none",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "riscv64"
+            )
         )))]
         {
             let _ = saved;
@@ -238,71 +309,83 @@ mod arch_hooks {
 
     #[inline(always)]
     pub fn irq_was_enabled(saved: usize) -> bool {
-        #[cfg(target_arch = "aarch64")]
-        { (saved & (1 << 7)) == 0 }
-        #[cfg(target_arch = "arm")]
-        { (saved & 1) == 0 }
-        #[cfg(target_arch = "x86_64")]
-        { (saved & (1 << 9)) != 0 }
-        #[cfg(target_arch = "riscv64")]
-        { (saved & (1 << 1)) != 0 }
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "x86_64",
-            target_arch = "riscv64"
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        {
+            (saved & (1 << 7)) == 0
+        }
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        {
+            (saved & 1) == 0
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            (saved & (1 << 9)) != 0
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        {
+            (saved & (1 << 1)) != 0
+        }
+        #[cfg(not(all(
+            target_os = "none",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "riscv64"
+            )
         )))]
-        { saved != 0 }
+        {
+            saved != 0
+        }
     }
 
     #[inline(always)]
     pub unsafe fn unmask_platform_irqs() {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         core::arch::asm!("msr daifclr, #0x2", "isb", options(nomem, nostack));
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
         core::arch::asm!("cpsie i", "isb", options(nomem, nostack));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         core::arch::asm!("sti", options(nomem, nostack));
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
         core::arch::asm!("csrrs zero, sstatus, 2", options(nomem, nostack));
     }
 
     pub fn native_core_id() -> Result<u32, SchedError> {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         unsafe {
             let mpidr: u64;
             core::arch::asm!("mrs {x}, mpidr_el1", x = out(reg) mpidr, options(nomem, nostack));
             Ok(((mpidr & 0xFF) | ((mpidr >> 8) & 0xFF00)) as u32)
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         unsafe {
             let apic_base = 0xFEE0_0020u64 as *const u32;
             Ok(read_volatile(apic_base) >> 24)
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
         unsafe {
             let hartid: usize;
             core::arch::asm!("csrr {x}, mhartid", x = out(reg) hartid, options(nomem, nostack));
             Ok(hartid as u32)
         }
-        #[cfg(target_arch = "arm")]
-        {
-            Err(SchedError::CoreIdProviderMissing)
-        }
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "x86_64",
-            target_arch = "riscv64",
-            target_arch = "arm"
+        #[cfg(not(all(
+            target_os = "none",
+            any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "riscv64")
         )))]
         {
             Ok(0)
         }
     }
 
-    pub extern "C" fn default_timer_rearm(irq_id: u32, interval_ticks: u64, eoir_addr: u64, flags: u64) {
+    pub extern "C" fn default_timer_rearm(
+        irq_id: u32,
+        interval_ticks: u64,
+        eoir_addr: u64,
+        flags: u64,
+    ) {
         let is_gicv3 = (flags & 1) != 0;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         unsafe {
             core::arch::asm!(
                 "msr cntv_tval_el0, {ticks}",
@@ -322,32 +405,35 @@ mod arch_hooks {
                 );
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
         let _ = interval_ticks;
 
         if !is_gicv3 && eoir_addr != 0 {
-            unsafe { write_volatile(eoir_addr as *mut u32, irq_id); }
+            unsafe {
+                write_volatile(eoir_addr as *mut u32, irq_id);
+            }
         }
     }
 
     pub extern "C" fn default_smp_wake(hw_cpu_id: u64, entry_addr: u64, context_id: u64) -> i64 {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         unsafe {
-            let mut x0 = PSCI_CPU_ON_64;
-            let mut x1 = hw_cpu_id;
-            let mut x2 = entry_addr;
-            let mut x3 = context_id;
+            let mut ret: u64 = PSCI_CPU_ON_64;
+            let mut out1 = hw_cpu_id;
+            let mut out2 = entry_addr;
+            let mut out3 = context_id;
             core::arch::asm!(
                 "smc #0",
-                inout("x0") x0,
-                inout("x1") x1,
-                inout("x2") x2,
-                inout("x3") x3,
+                inout("x0") ret,
+                inout("x1") out1,
+                inout("x2") out2,
+                inout("x3") out3,
                 options(nostack)
             );
-            x0 as i64
+            let _ = (out1, out2, out3);
+            ret as i64
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
         {
             let _ = (hw_cpu_id, entry_addr, context_id);
             -1
@@ -356,7 +442,7 @@ mod arch_hooks {
 
     pub extern "C" fn default_stack_init(stack_top: u64, entry_pc: u64, arg0: u64) -> u64 {
         let aligned = stack_top & !0xFu64;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         unsafe {
             let frame_addr = aligned.saturating_sub(size_of::<TrapFrame>() as u64);
             let tf = &mut *(frame_addr as *mut TrapFrame);
@@ -367,7 +453,7 @@ mod arch_hooks {
             tf.spsr_el1 = 0x3C5;
             return frame_addr;
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
         {
             let _ = (entry_pc, arg0);
             aligned
@@ -376,26 +462,29 @@ mod arch_hooks {
 
     #[inline(always)]
     pub unsafe fn set_stack_pointer(stack_top: usize) {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         core::arch::asm!("mov sp, {sp}", "isb", sp = in(reg) stack_top, options(nostack));
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
         core::arch::asm!("mov sp, {sp}", "isb", sp = in(reg) stack_top, options(nostack));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         core::arch::asm!("mov rsp, {sp}", sp = in(reg) stack_top, options(nostack));
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
         core::arch::asm!("mv sp, {sp}", sp = in(reg) stack_top, options(nomem, nostack));
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "x86_64",
-            target_arch = "riscv64"
+        #[cfg(not(all(
+            target_os = "none",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "riscv64"
+            )
         )))]
         let _ = stack_top;
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. TrapFrame, Vector Table & Preemptive Frame Registry
+// 2. TrapFrame, Vector Table & Per-Core SMP State
 // ---------------------------------------------------------------------------
 
 #[repr(C, align(16))]
@@ -415,10 +504,10 @@ pub struct TrapFrame {
 const _: () = assert!(offset_of!(TrapFrame, q) == 304);
 const _: () = assert!(size_of::<TrapFrame>() == 816);
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[unsafe(naked)]
 unsafe extern "C" fn aarch64_trap_common() {
-    naked_asm!(
+    core::arch::naked_asm!(
         "sub sp, sp, #816",
         "stp x0,  x1,  [sp, #0]",
         "stp x2,  x3,  [sp, #16]",
@@ -514,11 +603,11 @@ unsafe extern "C" fn aarch64_trap_common() {
     );
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[unsafe(naked)]
 #[unsafe(link_section = ".text.vectors")]
 pub unsafe extern "C" fn aarch64_vector_table() {
-    naked_asm!(
+    core::arch::naked_asm!(
         ".balign 2048",
         "ldr x19, ={sync}; b {common}; .balign 128",
         "ldr x19, ={irq};  b {common}; .balign 128",
@@ -543,30 +632,17 @@ pub unsafe extern "C" fn aarch64_vector_table() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 3. Per-Core Stacks, Topology Wake IDs & Preemptive Frame Slots
-// ---------------------------------------------------------------------------
-
 #[repr(C, align(4096))]
 struct CoreStack([u8; CORE_STACK_BYTES]);
 
-static CORE_BOOT_STACKS: [CoreStack; MAX_CORES] = [
-    CoreStack([0; CORE_STACK_BYTES]); MAX_CORES
-];
+static CORE_BOOT_STACKS: [CoreStack; MAX_CORES] = [const { CoreStack([0; CORE_STACK_BYTES]) }; MAX_CORES];
 
-static CORE_ONLINE: [AtomicBool; MAX_CORES] = [
-    AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-    AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-];
+static CORE_ONLINE: [AtomicBool; MAX_CORES] = [const { AtomicBool::new(false) }; MAX_CORES];
 
-static CORE_SLOT_FRAMES: [[AtomicUsize; MAX_SCHED_SLOTS]; MAX_CORES] = [
-    [const { AtomicUsize::new(0) }; MAX_SCHED_SLOTS]; MAX_CORES
-];
+static CORE_SLOT_FRAMES: [[AtomicUsize; MAX_SCHED_SLOTS]; MAX_CORES] =
+    [const { [const { AtomicUsize::new(0) }; MAX_SCHED_SLOTS] }; MAX_CORES];
 
-static CORE_ACTIVE_SLOT: [AtomicUsize; MAX_CORES] = [
-    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
-    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
-];
+static CORE_ACTIVE_SLOT: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
 
 pub fn secondary_stack_top(core_slot: usize) -> usize {
     let slot = core_slot % MAX_CORES;
@@ -581,6 +657,7 @@ pub fn register_slot_trap_frame(
     entry_pc: u64,
     arg0: u64,
 ) -> Result<u64, SchedError> {
+    ensure_default_hooks_installed();
     if core_slot >= MAX_CORES || slot_idx >= MAX_SCHED_SLOTS || entry_pc == 0 {
         return Err(SchedError::InvalidParameter);
     }
@@ -598,6 +675,7 @@ pub fn register_slot_trap_frame(
 }
 
 pub fn bring_up_secondary_cores_with_ids(entry_addr: u64, hw_cpu_ids: &[u64]) {
+    ensure_default_hooks_installed();
     let wake_addr = SMP_WAKE_FN.load(Ordering::Acquire);
     if wake_addr == 0 {
         return;
@@ -617,7 +695,7 @@ pub fn is_core_online(core_slot: usize) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Memory Map & SoC Allowlist Validation
+// 3. Memory Map & SoC Allowlist Validation
 // ---------------------------------------------------------------------------
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -730,7 +808,7 @@ pub fn validate_memory_maps(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Standalone SHA-256, HMAC-SHA256 & Constant-Time Comparison
+// 4. Standalone SHA-256, HMAC-SHA256, Constant-Time Compare & Scrubbing
 // ---------------------------------------------------------------------------
 
 const SHA256_K: [u32; 64] = [
@@ -822,7 +900,7 @@ pub fn hmac_sha256_32(key: &[u8; 32], domain: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 #[inline(never)]
-pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
         diff |= a[i] ^ b[i];
@@ -832,13 +910,23 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 fn scrub_slice_volatile(buf: &mut [u8]) {
     for b in buf.iter_mut() {
-        unsafe { write_volatile(b, 0); }
+        unsafe {
+            write_volatile(b, 0);
+        }
     }
     compiler_fence(Ordering::SeqCst);
 }
 
+fn is_zero_32(buf: &[u8; 32]) -> bool {
+    let mut acc = 0u8;
+    for &b in buf {
+        acc |= b;
+    }
+    acc == 0
+}
+
 // ---------------------------------------------------------------------------
-// 6. Per-Core IRQ Guard & Deterministic Scheduler (Single Static Table)
+// 5. Per-Core IRQ Guard & Deterministic Scheduler (with Auth + Epoch + Lockout)
 // ---------------------------------------------------------------------------
 
 #[repr(C, align(128))]
@@ -899,16 +987,6 @@ impl Drop for IrqGuard {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SchedSlotState {
-    Idle = 0,
-    Ready = 1,
-    Running = 2,
-    Blocked = 3,
-    Faulted = 4,
-}
-
 #[repr(C, align(128))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SchedSlot {
@@ -926,12 +1004,20 @@ pub struct SchedSlot {
 impl SchedSlot {
     pub const fn empty() -> Self {
         Self {
-            task_id: 0, base_prio: 0, effective_prio: 0, state: SchedSlotState::Idle,
-            wait_ticks: 0, remaining_ticks: 0, default_ticks: 0, fault_code: 0, paced_accum_q16: 0,
+            task_id: 0,
+            base_prio: 0,
+            effective_prio: 0,
+            state: SchedSlotState::Idle,
+            wait_ticks: 0,
+            remaining_ticks: 0,
+            default_ticks: 0,
+            fault_code: 0,
+            paced_accum_q16: 0,
         }
     }
     pub const fn task_id(&self) -> u64 { self.task_id }
     pub const fn state(&self) -> SchedSlotState { self.state }
+    pub const fn fault_code(&self) -> u32 { self.fault_code }
 }
 
 #[repr(C, align(128))]
@@ -943,30 +1029,305 @@ pub struct DeterministicScheduler {
     tick_count: u64,
     age_interval_ticks: u32,
     age_ceiling: u8,
+    key_provisioned: bool,
+    auth_locked: bool,
+    key_epoch: u64,
+    auth_denials: u64,
+    consecutive_auth_failures: u64,
+    auth_digest: [u8; AUTH_KEY_LEN],
+    last_event: SchedAuditEvent,
+}
+
+impl Drop for DeterministicScheduler {
+    fn drop(&mut self) {
+        scrub_slice_volatile(&mut self.auth_digest);
+        self.key_provisioned = false;
+    }
 }
 
 impl DeterministicScheduler {
     pub const fn new(age_interval_ticks: u32, age_ceiling: u8) -> Self {
         Self {
             slots: [SchedSlot::empty(); MAX_SCHED_SLOTS],
-            ready_mask: 0, cursor: 0, current_slot: None, tick_count: 0,
+            ready_mask: 0,
+            cursor: 0,
+            current_slot: None,
+            tick_count: 0,
             age_interval_ticks: if age_interval_ticks == 0 { 1 } else { age_interval_ticks },
             age_ceiling: if age_ceiling == 0 { 1 } else { age_ceiling },
+            key_provisioned: false,
+            auth_locked: false,
+            key_epoch: 0,
+            auth_denials: 0,
+            consecutive_auth_failures: 0,
+            auth_digest: [0u8; AUTH_KEY_LEN],
+            last_event: SchedAuditEvent::None,
         }
     }
 
-    pub const fn tick_count(&self) -> u64 { self.tick_count }
+    pub const fn scale_ticks_q16(base: u32, duty_q16: u32) -> u32 {
+        if base == 0 || duty_q16 == 0 {
+            return 0;
+        }
+        let duty = if duty_q16 > Q16_UNIT { Q16_UNIT } else { duty_q16 };
+        let rounded = ((base as u64 * duty as u64) + Q16_HALF as u64) / Q16_UNIT as u64;
+        let clamped = if rounded > u32::MAX as u64 { u32::MAX as u64 } else { rounded };
+        if clamped == 0 { 1 } else { clamped as u32 }
+    }
 
-    pub fn register_task(&mut self, slot_idx: usize, task_id: u64, base_prio: u8, default_ticks: u32) -> Result<(), SchedError> {
-        if slot_idx >= MAX_SCHED_SLOTS || task_id == 0 { return Err(SchedError::InvalidParameter); }
-        if self.slots[slot_idx].state != SchedSlotState::Idle { return Err(SchedError::SlotOccupied); }
+    pub const fn slot(&self, index: usize) -> Option<&SchedSlot> {
+        if index < MAX_SCHED_SLOTS { Some(&self.slots[index]) } else { None }
+    }
+    pub const fn ready_mask(&self) -> u64 { self.ready_mask }
+    pub const fn tick_count(&self) -> u64 { self.tick_count }
+    pub const fn key_epoch(&self) -> u64 { self.key_epoch }
+    pub const fn auth_denials(&self) -> u64 { self.auth_denials }
+    pub const fn is_auth_locked(&self) -> bool { self.auth_locked }
+    pub const fn last_event(&self) -> SchedAuditEvent { self.last_event }
+
+    fn digest_key(key: &[u8; AUTH_KEY_LEN], epoch: u64) -> [u8; AUTH_KEY_LEN] {
+        hmac_sha256_32(key, b"sched-auth-epoch-v1", &epoch.to_le_bytes())
+    }
+
+    fn record_auth_failure(&mut self) -> SchedError {
+        self.auth_denials = self.auth_denials.saturating_add(1);
+        self.consecutive_auth_failures = self.consecutive_auth_failures.saturating_add(1);
+        if self.consecutive_auth_failures >= MAX_AUTH_FAILURES_BEFORE_LOCK {
+            self.auth_locked = true;
+            self.last_event = SchedAuditEvent::AuthLocked;
+            SchedError::AuthLocked
+        } else {
+            self.last_event = SchedAuditEvent::AuthDenied;
+            SchedError::AuthMismatch
+        }
+    }
+
+    pub fn provision_auth_key(&mut self, key: &[u8; AUTH_KEY_LEN]) -> Result<(), SchedError> {
+        self.provision_auth_key_with_epoch(key, 1)
+    }
+
+    pub fn provision_auth_key_with_epoch(&mut self, key: &[u8; AUTH_KEY_LEN], epoch: u64) -> Result<(), SchedError> {
+        if epoch == 0 {
+            return Err(SchedError::InvalidParameter);
+        }
+        if self.auth_locked {
+            self.auth_denials = self.auth_denials.saturating_add(1);
+            self.last_event = SchedAuditEvent::AuthLocked;
+            return Err(SchedError::AuthLocked);
+        }
+        if is_zero_32(key) {
+            let err = self.record_auth_failure();
+            return Err(if err == SchedError::AuthLocked { err } else { SchedError::ZeroAuthKey });
+        }
+        if self.key_provisioned {
+            return Err(SchedError::KeyAlreadyProvisioned);
+        }
+        self.auth_digest = Self::digest_key(key, epoch);
+        self.key_epoch = epoch;
+        self.key_provisioned = true;
+        self.consecutive_auth_failures = 0;
+        self.last_event = SchedAuditEvent::KeyProvisioned;
+        Ok(())
+    }
+
+    pub fn verify_auth_key(&mut self, candidate: &[u8; AUTH_KEY_LEN]) -> Result<(), SchedError> {
+        if !self.key_provisioned {
+            return Err(SchedError::KeyNotProvisioned);
+        }
+        let ep = self.key_epoch;
+        self.verify_auth_key_at_epoch(candidate, ep)
+    }
+
+    pub fn verify_auth_key_at_epoch(&mut self, candidate: &[u8; AUTH_KEY_LEN], epoch: u64) -> Result<(), SchedError> {
+        if self.auth_locked {
+            self.auth_denials = self.auth_denials.saturating_add(1);
+            self.last_event = SchedAuditEvent::AuthLocked;
+            return Err(SchedError::AuthLocked);
+        }
+        if !self.key_provisioned {
+            return Err(SchedError::KeyNotProvisioned);
+        }
+        if epoch == 0 {
+            return Err(SchedError::InvalidParameter);
+        }
+        if epoch != self.key_epoch {
+            self.auth_denials = self.auth_denials.saturating_add(1);
+            self.last_event = SchedAuditEvent::AuthDenied;
+            return Err(SchedError::StaleEpoch);
+        }
+        let expected = Self::digest_key(candidate, epoch);
+        if !constant_time_eq_32(&expected, &self.auth_digest) {
+            return Err(self.record_auth_failure());
+        }
+        self.consecutive_auth_failures = 0;
+        Ok(())
+    }
+
+    pub fn rotate_auth_key(&mut self, old_key: &[u8; AUTH_KEY_LEN], new_key: &[u8; AUTH_KEY_LEN]) -> Result<(), SchedError> {
+        let next_epoch = self.key_epoch.saturating_add(1);
+        self.rotate_auth_key_to_epoch(old_key, self.key_epoch, new_key, next_epoch)
+    }
+
+    pub fn rotate_auth_key_to_epoch(
+        &mut self,
+        old_key: &[u8; AUTH_KEY_LEN],
+        old_epoch: u64,
+        new_key: &[u8; AUTH_KEY_LEN],
+        new_epoch: u64,
+    ) -> Result<(), SchedError> {
+        if new_epoch == 0 || old_epoch == 0 {
+            return Err(SchedError::InvalidParameter);
+        }
+        self.verify_auth_key_at_epoch(old_key, old_epoch)?;
+        if is_zero_32(new_key) {
+            return Err(SchedError::ZeroAuthKey);
+        }
+        if new_epoch <= old_epoch {
+            return Err(SchedError::StaleEpoch);
+        }
+        if constant_time_eq_32(old_key, new_key) {
+            return Err(SchedError::InvalidParameter);
+        }
+        self.auth_digest = Self::digest_key(new_key, new_epoch);
+        self.key_epoch = new_epoch;
+        self.consecutive_auth_failures = 0;
+        self.last_event = SchedAuditEvent::KeyRotated;
+        Ok(())
+    }
+
+    pub fn register_task_auth(
+        &mut self,
+        key: &[u8; AUTH_KEY_LEN],
+        slot_idx: usize,
+        task_id: u64,
+        base_prio: u8,
+        default_ticks: u32,
+    ) -> Result<(), SchedError> {
+        self.verify_auth_key(key)?;
+        if slot_idx >= MAX_SCHED_SLOTS || task_id == 0 {
+            return Err(SchedError::InvalidParameter);
+        }
+        if self.slots[slot_idx].state != SchedSlotState::Idle {
+            return Err(SchedError::SlotOccupied);
+        }
         let ticks = default_ticks.max(1);
         self.slots[slot_idx] = SchedSlot {
-            task_id, base_prio, effective_prio: base_prio.min(self.age_ceiling),
-            state: SchedSlotState::Ready, wait_ticks: 0, remaining_ticks: ticks,
-            default_ticks: ticks, fault_code: 0, paced_accum_q16: 0,
+            task_id,
+            base_prio,
+            effective_prio: base_prio.min(self.age_ceiling),
+            state: SchedSlotState::Ready,
+            wait_ticks: 0,
+            remaining_ticks: ticks,
+            default_ticks: ticks,
+            fault_code: 0,
+            paced_accum_q16: 0,
         };
         self.ready_mask |= 1u64 << slot_idx;
+        self.last_event = SchedAuditEvent::TaskRegistered;
+        Ok(())
+    }
+
+    pub fn block_slot_auth(&mut self, key: &[u8; AUTH_KEY_LEN], slot_idx: usize) -> Result<(), SchedError> {
+        self.verify_auth_key(key)?;
+        if slot_idx >= MAX_SCHED_SLOTS {
+            return Err(SchedError::InvalidParameter);
+        }
+        let s = &mut self.slots[slot_idx];
+        if s.state != SchedSlotState::Ready && s.state != SchedSlotState::Running {
+            return Err(SchedError::InvalidSlotState);
+        }
+        s.state = SchedSlotState::Blocked;
+        self.ready_mask &= !(1u64 << slot_idx);
+        if self.current_slot == Some(slot_idx) {
+            self.current_slot = None;
+        }
+        self.last_event = SchedAuditEvent::TaskBlocked;
+        Ok(())
+    }
+
+    pub fn unblock_slot_auth(&mut self, key: &[u8; AUTH_KEY_LEN], slot_idx: usize) -> Result<(), SchedError> {
+        self.verify_auth_key(key)?;
+        if slot_idx >= MAX_SCHED_SLOTS {
+            return Err(SchedError::InvalidParameter);
+        }
+        let s = &mut self.slots[slot_idx];
+        if s.state != SchedSlotState::Blocked {
+            return Err(SchedError::InvalidSlotState);
+        }
+        s.state = SchedSlotState::Ready;
+        s.wait_ticks = 0;
+        self.ready_mask |= 1u64 << slot_idx;
+        self.last_event = SchedAuditEvent::TaskUnblocked;
+        Ok(())
+    }
+
+    pub fn fault_slot_auth(&mut self, key: &[u8; AUTH_KEY_LEN], slot_idx: usize, fault_code: u32) -> Result<(), SchedError> {
+        self.verify_auth_key(key)?;
+        if slot_idx >= MAX_SCHED_SLOTS {
+            return Err(SchedError::InvalidParameter);
+        }
+        let s = &mut self.slots[slot_idx];
+        if s.state == SchedSlotState::Idle {
+            return Err(SchedError::InvalidSlotState);
+        }
+        s.state = SchedSlotState::Faulted;
+        s.fault_code = fault_code;
+        self.ready_mask &= !(1u64 << slot_idx);
+        if self.current_slot == Some(slot_idx) {
+            self.current_slot = None;
+        }
+        self.last_event = SchedAuditEvent::SlotFault;
+        Ok(())
+    }
+
+    pub fn unregister_task_auth(&mut self, key: &[u8; AUTH_KEY_LEN], slot_idx: usize) -> Result<(), SchedError> {
+        self.verify_auth_key(key)?;
+        if slot_idx >= MAX_SCHED_SLOTS {
+            return Err(SchedError::InvalidParameter);
+        }
+        if self.slots[slot_idx].state == SchedSlotState::Idle {
+            return Err(SchedError::InvalidSlotState);
+        }
+        self.slots[slot_idx] = SchedSlot::empty();
+        self.ready_mask &= !(1u64 << slot_idx);
+        if self.current_slot == Some(slot_idx) {
+            self.current_slot = None;
+        }
+        self.last_event = SchedAuditEvent::TaskRemoved;
+        Ok(())
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), SchedError> {
+        let mut expected_mask = 0u64;
+        for (i, s) in self.slots.iter().enumerate() {
+            match s.state {
+                SchedSlotState::Idle => {
+                    if s.task_id != 0 {
+                        return Err(SchedError::InvariantViolation);
+                    }
+                }
+                SchedSlotState::Ready => {
+                    if s.task_id == 0 {
+                        return Err(SchedError::InvariantViolation);
+                    }
+                    expected_mask |= 1u64 << i;
+                }
+                SchedSlotState::Running => {
+                    if s.task_id == 0 || self.current_slot != Some(i) {
+                        return Err(SchedError::InvariantViolation);
+                    }
+                    expected_mask |= 1u64 << i;
+                }
+                SchedSlotState::Blocked | SchedSlotState::Faulted => {
+                    if s.task_id == 0 {
+                        return Err(SchedError::InvariantViolation);
+                    }
+                }
+            }
+        }
+        if self.ready_mask != expected_mask {
+            return Err(SchedError::InvariantViolation);
+        }
         Ok(())
     }
 
@@ -979,14 +1340,20 @@ impl DeterministicScheduler {
             let idx = bit.trailing_zeros() as usize;
             mask ^= bit;
             let slot = &self.slots[idx];
-            if slot.state != SchedSlotState::Ready && slot.state != SchedSlotState::Running { continue; }
+            if slot.state != SchedSlotState::Ready && slot.state != SchedSlotState::Running {
+                continue;
+            }
             let dist = (idx + MAX_SCHED_SLOTS - base_cur) % MAX_SCHED_SLOTS;
             let cand_prio = slot.effective_prio;
             let take = match best {
                 None => true,
-                Some((bp, bd, bi)) => cand_prio > bp || (cand_prio == bp && (dist < bd || (dist == bd && idx < bi))),
+                Some((bp, bd, bi)) => {
+                    cand_prio > bp || (cand_prio == bp && (dist < bd || (dist == bd && idx < bi)))
+                }
             };
-            if take { best = Some((cand_prio, dist, idx)); }
+            if take {
+                best = Some((cand_prio, dist, idx));
+            }
         }
         best.map(|(_, _, idx)| idx)
     }
@@ -1007,6 +1374,7 @@ impl DeterministicScheduler {
             }
         }
         if duty_scale_q16 == 0 {
+            self.last_event = SchedAuditEvent::ThermalHold;
             return None;
         }
         if let Some(prev) = self.current_slot {
@@ -1034,10 +1402,16 @@ impl DeterministicScheduler {
             slot.state = SchedSlotState::Ready;
             slot.remaining_ticks = slot.default_ticks.max(1);
             self.current_slot = None;
+            self.last_event = SchedAuditEvent::QuantumReloaded;
         } else {
             slot.state = SchedSlotState::Running;
             slot.remaining_ticks = after;
             self.current_slot = Some(next);
+            self.last_event = if duty < Q16_UNIT {
+                SchedAuditEvent::ThermalPaced
+            } else {
+                SchedAuditEvent::TaskDispatched
+            };
         }
         Some(next)
     }
@@ -1081,7 +1455,7 @@ pub fn core_scheduler(core_slot: usize) -> &'static PerCoreSchedCell {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Generation-Guarded IRQ Binding & Preemptive Trap Dispatch
+// 6. Generation-Guarded IRQ Binding & Preemptive Trap Dispatch
 // ---------------------------------------------------------------------------
 
 pub struct IrqBindingLease {
@@ -1096,16 +1470,14 @@ struct BindingSlot {
     thunk_addr: AtomicUsize,
 }
 
-static BINDING_SLOTS: [BindingSlot; MAX_CORES] = [
-    BindingSlot { active: AtomicBool::new(false), generation: AtomicU64::new(0), ctx_addr: AtomicUsize::new(0), thunk_addr: AtomicUsize::new(0) },
-    BindingSlot { active: AtomicBool::new(false), generation: AtomicU64::new(0), ctx_addr: AtomicUsize::new(0), thunk_addr: AtomicUsize::new(0) },
-    BindingSlot { active: AtomicBool::new(false), generation: AtomicU64::new(0), ctx_addr: AtomicUsize::new(0), thunk_addr: AtomicUsize::new(0) },
-    BindingSlot { active: AtomicBool::new(false), generation: AtomicU64::new(0), ctx_addr: AtomicUsize::new(0), thunk_addr: AtomicUsize::new(0) },
-    BindingSlot { active: AtomicBool::new(false), generation: AtomicU64::new(0), ctx_addr: AtomicUsize::new(0), thunk_addr: AtomicUsize::new(0) },
-    BindingSlot { active: AtomicBool::new(false), generation: AtomicU64::new(0), ctx_addr: AtomicUsize::new(0), thunk_addr: AtomicUsize::new(0) },
-    BindingSlot { active: AtomicBool::new(false), generation: AtomicU64::new(0), ctx_addr: AtomicUsize::new(0), thunk_addr: AtomicUsize::new(0) },
-    BindingSlot { active: AtomicBool::new(false), generation: AtomicU64::new(0), ctx_addr: AtomicUsize::new(0), thunk_addr: AtomicUsize::new(0) },
-];
+static BINDING_SLOTS: [BindingSlot; MAX_CORES] = [const {
+    BindingSlot {
+        active: AtomicBool::new(false),
+        generation: AtomicU64::new(0),
+        ctx_addr: AtomicUsize::new(0),
+        thunk_addr: AtomicUsize::new(0),
+    }
+}; MAX_CORES];
 
 pub type IrqThunk = extern "C" fn(ctx_addr: usize, trap_frame_addr: usize) -> usize;
 
@@ -1160,7 +1532,7 @@ pub extern "C" fn rust_serror_entry(tf: *mut TrapFrame) -> *mut TrapFrame {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Alias-Free Timer State & Synchronized Multi-Core Boot Entry
+// 7. Timer Domain & Synchronized Multi-Core Boot Entry
 // ---------------------------------------------------------------------------
 
 pub struct TimerDomainConfig {
@@ -1202,6 +1574,7 @@ pub fn timer_irq_count() -> u64 {
 }
 
 extern "C" fn preemptive_timer_thunk(ctx_addr: usize, tf_addr: usize) -> usize {
+    ensure_default_hooks_installed();
     if ctx_addr == 0 {
         return tf_addr;
     }
@@ -1240,6 +1613,7 @@ extern "C" fn preemptive_timer_thunk(ctx_addr: usize, tf_addr: usize) -> usize {
     next_tf
 }
 
+#[cfg(all(not(test), not(feature = "std"), target_os = "none"))]
 unsafe fn zero_bss_checked() {
     let start = NonNull::new_unchecked(core::ptr::addr_of_mut!(__bss_start));
     let end = core::ptr::addr_of_mut!(__bss_end) as usize;
@@ -1252,19 +1626,21 @@ unsafe fn zero_bss_checked() {
 }
 
 pub fn boot_core_entry(
+    entry_pa: u64,
     hw_cpu_ids: &[u64],
     ram: &[RamRegion],
     mmio: &[MmioRegion],
     soc_allowlist: &[SocMmioSpec],
     require_silicon_verified: bool,
 ) -> ! {
+    ensure_default_hooks_installed();
     if validate_memory_maps(ram, mmio, soc_allowlist, require_silicon_verified).is_err() {
         arch_hooks::halt_forever();
     }
 
     let core_id = resolve_core_id().unwrap_or(0) as usize % MAX_CORES;
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     unsafe {
         let vbar = aarch64_vector_table as *const () as usize as u64;
         core::arch::asm!("msr vbar_el1, {vbar}", "isb", vbar = in(reg) vbar, options(nostack));
@@ -1272,19 +1648,18 @@ pub fn boot_core_entry(
 
     let _lease = bind_irq_handler(core_id, &TIMER_DOMAIN, preemptive_timer_thunk);
 
-    if core_id == 0 && hw_cpu_ids.len() > 1 {
-        let entry_pa = _start as *const () as usize as u64;
+    if core_id == 0 && hw_cpu_ids.len() > 1 && entry_pa != 0 {
         bring_up_secondary_cores_with_ids(entry_pa, hw_cpu_ids);
     }
 
-    unsafe { arch_hooks::unmask_platform_irqs(); }
+    unsafe {
+        arch_hooks::unmask_platform_irqs();
+    }
     arch_hooks::halt_forever();
 }
 
-#[cfg(not(test))]
-#[unsafe(no_mangle)]
-#[unsafe(link_section = ".text.boot")]
-pub extern "C" fn _start() -> ! {
+#[cfg(all(not(test), not(feature = "std"), target_os = "none"))]
+pub unsafe fn bare_metal_boot_start() -> ! {
     install_arch_hooks(ArchHooks::default_for_target());
     let core_slot = current_core_slot();
     let stack_top = if core_slot == 0 {
@@ -1292,28 +1667,38 @@ pub extern "C" fn _start() -> ! {
     } else {
         secondary_stack_top(core_slot)
     };
-    unsafe {
-        let _ = arch_hooks::mask_irqs();
-        arch_hooks::set_stack_pointer(stack_top);
-        if core_slot == 0 {
-            zero_bss_checked();
-            BSS_READY.store(true, Ordering::Release);
-        } else {
-            while !BSS_READY.load(Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
+    arch_hooks::mask_irqs();
+    arch_hooks::set_stack_pointer(stack_top);
+    if core_slot == 0 {
+        zero_bss_checked();
+        BSS_READY.store(true, Ordering::Release);
+    } else {
+        while !BSS_READY.load(Ordering::Acquire) {
+            core::hint::spin_loop();
         }
     }
 
-    let ram = [
-        RamRegion { base_addr: 0x4000_0000, size_bytes: 0x0400_0000, kind: RamKind::Usable, cacheable: true },
-    ];
-    let mmio = [
-        MmioRegion { base_addr: 0x0800_0000, size_bytes: 0x0010_0000, kind: MmioDeviceKind::InterruptController, device_nGnRnE: true },
-    ];
-    let soc_table = [
-        SocMmioSpec { board_id: "board-gicv3", base_addr: 0x0800_0000, size_bytes: 0x0010_0000, kind: MmioDeviceKind::InterruptController, require_device_ngnrne: true, verified_on_silicon: false },
-    ];
+    let ram = [RamRegion {
+        base_addr: 0x4000_0000,
+        size_bytes: 0x0400_0000,
+        kind: RamKind::Usable,
+        cacheable: true,
+    }];
+    let mmio = [MmioRegion {
+        base_addr: 0x0800_0000,
+        size_bytes: 0x0010_0000,
+        kind: MmioDeviceKind::InterruptController,
+        device_nGnRnE: true,
+    }];
+    let soc_table = [SocMmioSpec {
+        board_id: "board-gicv3",
+        base_addr: 0x0800_0000,
+        size_bytes: 0x0010_0000,
+        kind: MmioDeviceKind::InterruptController,
+        require_device_ngnrne: true,
+        verified_on_silicon: false,
+    }];
     let hw_ids = [0u64];
-    boot_core_entry(&hw_ids, &ram, &mmio, &soc_table, false);
+    let entry_pa = bare_metal_boot_start as *const () as usize as u64;
+    boot_core_entry(entry_pa, &hw_ids, &ram, &mmio, &soc_table, false);
 }
