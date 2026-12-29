@@ -12,6 +12,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   KANI_VERSION: 0.68.0
+  ISABELLE_VERSION: Isabelle2025
 
 jobs:
   prepare-crate:
@@ -568,6 +569,83 @@ jobs:
           name: kani-log-${{ matrix.harness }}
           path: kani-${{ matrix.harness }}.log
 
+  rocq-proof:
+    name: Coq/Rocq formal scheduler model check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-version: "4.14.x"
+          opam-init: true
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.opam
+            rocq-evidence
+          key: rocq-opam-${{ runner.os }}-ocaml-4.14
+          restore-keys: |
+            rocq-opam-${{ runner.os }}-
+      - name: Install Rocq and compile/check DeterministicScheduler.v
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p rocq-evidence
+          if ! command -v rocq >/dev/null 2>&1; then
+            opam update
+            opam install -y rocq-runtime rocq-stdlib
+          fi
+          eval "$(opam env)"
+          test -f formal/DeterministicScheduler.v
+          rocq compile formal/DeterministicScheduler.v | tee rocq-evidence/rocq-compile.log
+          rocq check formal/DeterministicScheduler.v | tee rocq-evidence/rocq-check.log
+          sha256sum formal/DeterministicScheduler.v formal/DeterministicScheduler.vo > rocq-evidence/rocq.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-rocq-evidence
+          path: rocq-evidence/
+          if-no-files-found: error
+
+  isabelle-proof:
+    name: Isabelle/HOL formal scheduler model check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.isabelle
+            /opt/isabelle
+            isabelle-evidence
+          key: isabelle-${{ env.ISABELLE_VERSION }}-${{ runner.os }}
+          restore-keys: |
+            isabelle-${{ env.ISABELLE_VERSION }}-
+      - name: Install Isabelle and build DeterministicScheduler.thy
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p isabelle-evidence /opt/isabelle
+          test -f formal/DeterministicScheduler.thy
+          if [ ! -x /opt/isabelle/${ISABELLE_VERSION}/bin/isabelle ]; then
+            curl -fsSL "https://isabelle.in.tum.de/dist/${ISABELLE_VERSION}_linux.tar.gz" -o /tmp/isabelle.tar.gz
+            tar -xzf /tmp/isabelle.tar.gz -C /opt/isabelle
+          fi
+          ISABELLE="/opt/isabelle/${ISABELLE_VERSION}/bin/isabelle"
+          if [ ! -f formal/ROOT ]; then
+            cat > formal/ROOT <<'EOF'
+          session DeterministicScheduler = Main +
+            theories
+              DeterministicScheduler
+          EOF
+          fi
+          "$ISABELLE" build -d formal -v DeterministicScheduler | tee isabelle-evidence/isabelle-build.log
+          sha256sum formal/DeterministicScheduler.thy formal/ROOT > isabelle-evidence/isabelle.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-isabelle-evidence
+          path: isabelle-evidence/
+          if-no-files-found: error
+
   isa-and-layout-audit:
     name: AArch64 disassembly, symbols & object digest
     needs: prepare-crate
@@ -621,6 +699,8 @@ jobs:
       - qemu-aarch64-execution
       - miri-verification
       - kani-formal-proofs
+      - rocq-proof
+      - isabelle-proof
       - isa-and-layout-audit
     runs-on: ubuntu-latest
     steps:
@@ -635,6 +715,14 @@ jobs:
           path: downloaded-artifacts/qemu
       - uses: actions/download-artifact@v4
         with:
+          name: scheduler-rocq-evidence
+          path: downloaded-artifacts/rocq
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-isabelle-evidence
+          path: downloaded-artifacts/isabelle
+      - uses: actions/download-artifact@v4
+        with:
           name: scheduler-isa-audit
           path: downloaded-artifacts/isa
       - name: Assemble dossier & verify SHA-256 digests
@@ -645,6 +733,8 @@ jobs:
           cp downloaded-artifacts/bootstrap/bootstrap-crate.tar certification-dossier/bootstrap-crate.tar
           cp downloaded-artifacts/isa/scheduler.o certification-dossier/scheduler.o
           cp downloaded-artifacts/qemu/qemu_sched_smoke.sha256 certification-dossier/qemu_sched_smoke.sha256
+          cp downloaded-artifacts/rocq/rocq.sha256 certification-dossier/rocq.sha256
+          cp downloaded-artifacts/isabelle/isabelle.sha256 certification-dossier/isabelle.sha256
           cp downloaded-artifacts/isa/scheduler.o.sha256 certification-dossier/scheduler.o.sha256
 
           sha256sum \
@@ -657,7 +747,7 @@ jobs:
           cat > certification-dossier/toe-manifest.json <<EOF
           {
             "toe_component": "DeterministicScheduler",
-            "schema_version": "1.19-kani-epoch-lockout",
+            "schema_version": "1.19-kani-epoch-lockout-rocq-isabelle",
             "repository": "${GITHUB_REPOSITORY}",
             "commit_sha": "${GITHUB_SHA}",
             "git_ref": "${GITHUB_REF}",
@@ -672,6 +762,10 @@ jobs:
               "proof_auth_lockout_after_max_failures",
               "proof_slot_auth_transitions_preserve_invariants"
             ],
+            "formal_proofs": {
+              "rocq": "formal/DeterministicScheduler.v",
+              "isabelle": "formal/DeterministicScheduler.thy"
+            },
             "certification_status": "evidence-only-requires-accredited-lab-review",
             "boundary_notes": {
               "hardware_root_of_trust": "Keys are still in-memory capability bytes—no TPM/Secure Element/TrustZone sealing or attested provisioning.",
