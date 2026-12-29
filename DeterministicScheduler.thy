@@ -125,7 +125,9 @@ lemma auth_lockout_monotonic:
   assumes "auth_locked s"
     and "provision_auth_key_with_epoch_model s k ep = (s', err)"
   shows "auth_locked s'"
-  using assms by (simp add: provision_auth_key_with_epoch_model_def)
+  using assms
+  by (cases "ep = 0")
+     (auto simp: provision_auth_key_with_epoch_model_def split: if_splits)
 
 lemma scale_ticks_q16_zero_duty:
   "scale_ticks_q16 b 0 = 0"
@@ -134,6 +136,7 @@ lemma scale_ticks_q16_zero_duty:
 lemma scale_ticks_q16_positive:
   assumes "b > 0" "d > 0"
   shows "scale_ticks_q16 b d \<ge> 1"
-  using assms by (simp add: scale_ticks_q16_def)
+  using assms
+  by (simp add: scale_ticks_q16_def min_def Let_def)
 
 end
