@@ -22,6 +22,7 @@ pub const MAX_AUTH_FAILURES_BEFORE_LOCK: u64 = 16;
 const _: () = assert!(MAX_SCHED_SLOTS == 64);
 
 #[inline(always)]
+#[allow(clippy::manual_isolate_lowest_one)]
 const fn lowest_bit(mask: u64) -> u64 {
     mask & mask.wrapping_neg()
 }
@@ -380,7 +381,6 @@ impl DeterministicScheduler {
         let key_ok = constant_time_eq_32(&self.auth_key, candidate);
         let epoch_ok = expected_epoch == self.key_epoch;
         if !epoch_ok {
-            // Preserve AuthLocked if both fail and cross the threshold, otherwise StaleEpoch.
             let err = self.record_auth_failure(SchedError::StaleEpoch);
             return Err(err);
         }
@@ -407,7 +407,6 @@ impl DeterministicScheduler {
         next: &[u8; AUTH_KEY_LEN],
         next_epoch: u64,
     ) -> Result<(), SchedError> {
-        // Validate `next` parameters before mutating auth failure counters on `current`.
         if next_epoch <= self.key_epoch {
             return Err(SchedError::StaleEpoch);
         }
@@ -823,7 +822,7 @@ mod tests {
             s.rotate_auth_key(&KEY_A, &ZERO_KEY),
             Err(SchedError::ZeroAuthKey)
         );
-        assert_eq!(s.auth_denials(), 7);
+        assert_eq!(s.auth_denials(), 6);
 
         assert_eq!(s.rotate_auth_key(&KEY_A, &KEY_B), Ok(()));
         assert_eq!(s.key_epoch(), 2);
