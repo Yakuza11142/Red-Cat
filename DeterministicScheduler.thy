@@ -93,7 +93,7 @@ definition scheduler_invariant :: "scheduler_state \<Rightarrow> bool" where
           b = is_runnable (slot_state_val sl) \<and>
           paced_accum_q16 sl < Q16_UNIT \<and>
           (slot_state_val sl = Idle \<longrightarrow> task_id sl = 0 \<and> default_ticks sl = 0) \<and>
-          (slot_state_val sl \<noteq> Idle \<longrightarrow> task_id sl \<noteq> 0 \<and> default_ticks sl \<noteq> 0)) \<and>
+          (slot_state_val sl \<noteq> Idle \<longrightarrow> task_id sl \<noteq> 0 \<and> default_ticks sl <> 0)) \<and>
      (case current_slot s of
         None \<Rightarrow> count_running (slots s) = 0
       | Some i \<Rightarrow> i < MAX_SCHED_SLOTS \<and>
@@ -126,8 +126,7 @@ lemma auth_lockout_monotonic:
     and "provision_auth_key_with_epoch_model s k ep = (s', err)"
   shows "auth_locked s'"
   using assms
-  by (cases "ep = 0")
-     (auto simp: provision_auth_key_with_epoch_model_def split: if_splits)
+  by (auto simp: provision_auth_key_with_epoch_model_def Let_def split: if_splits)
 
 lemma scale_ticks_q16_zero_duty:
   "scale_ticks_q16 b 0 = 0"
