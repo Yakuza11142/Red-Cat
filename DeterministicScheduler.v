@@ -1,9 +1,10 @@
-From Stdlib Require Import Arith Bool Lia ZArith.
+From Stdlib Require Import Arith Bool Lia ZArith NArith.
 
 Definition MAX_SCHED_SLOTS : nat := 64.
 Definition Q16_UNIT : nat := 65536.
 Definition Q16_HALF : nat := 32768.
 Definition MAX_AUTH_FAILURES_BEFORE_LOCK : nat := 16.
+Definition U32_MAX_NAT : nat := N.to_nat 4294967295.
 
 Inductive slot_state : Type :=
   | Idle
@@ -88,7 +89,7 @@ Definition scale_ticks_q16 (base_ticks duty_scale_q16 : nat) : nat :=
     let duty := if Nat.leb duty_scale_q16 Q16_UNIT then duty_scale_q16 else Q16_UNIT in
     let prod := base_ticks * duty in
     let rounded := (prod + Q16_HALF) / Q16_UNIT in
-    let scaled := if Nat.leb rounded 4294967295 then rounded else 4294967295 in
+    let scaled := if Nat.leb rounded U32_MAX_NAT then rounded else U32_MAX_NAT in
     if scaled =? 0 then 1 else scaled.
 
 Definition nth_slot (ls : list sched_slot) (i : nat) : sched_slot :=
@@ -209,7 +210,10 @@ Theorem auth_lockout_monotonic :
 Proof.
   intros s key_nonzero epoch s' err Hlock Hcall.
   unfold provision_auth_key_with_epoch_model in Hcall.
-  destruct (epoch =? 0); rewrite Hlock in Hcall; inversion Hcall; subst; reflexivity.
+  destruct (epoch =? 0).
+  - inversion Hcall; subst; exact Hlock.
+  - rewrite Hlock in Hcall.
+    inversion Hcall; subst; reflexivity.
 Qed.
 
 (* Theorem 2: Zero duty scaling is zero *)
@@ -229,7 +233,7 @@ Proof.
   apply Nat.eqb_neq in Hb. apply Nat.eqb_neq in Hd.
   rewrite Hb, Hd. simpl.
   destruct (Nat.leb duty Q16_UNIT);
-    destruct (Nat.leb ((base * _) / Q16_UNIT) 4294967295);
+    destruct (Nat.leb ((base * _) / Q16_UNIT) U32_MAX_NAT);
     destruct (Nat.eqb _ 0) eqn:Z;
     try (apply Nat.eqb_eq in Z; rewrite Z);
     lia.
