@@ -576,13 +576,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ocaml/setup-ocaml@v3
         with:
-          ocaml-version: "4.14.x"
-          opam-init: true
+          ocaml-compiler: "4.14.x"
       - uses: actions/cache@v4
         with:
-          path: |
-            ~/.opam
-            rocq-evidence
+          path: ~/.opam
           key: rocq-opam-${{ runner.os }}-ocaml-4.14
           restore-keys: |
             rocq-opam-${{ runner.os }}-
@@ -591,12 +588,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p rocq-evidence
+          eval "$(opam env)" || true
           if ! command -v rocq >/dev/null 2>&1; then
             opam update
             opam install -y rocq-runtime rocq-stdlib
+            eval "$(opam env)"
           fi
-          eval "$(opam env)"
-          test -f formal/DeterministicScheduler.v
+          if [ ! -f formal/DeterministicScheduler.v ]; then
+            echo "MISSING formal/DeterministicScheduler.v" >&2
+            exit 1
+          fi
           rocq compile formal/DeterministicScheduler.v | tee rocq-evidence/rocq-compile.log
           rocq check formal/DeterministicScheduler.v | tee rocq-evidence/rocq-check.log
           sha256sum formal/DeterministicScheduler.v formal/DeterministicScheduler.vo > rocq-evidence/rocq.sha256
@@ -616,7 +617,6 @@ jobs:
           path: |
             ~/.isabelle
             /opt/isabelle
-            isabelle-evidence
           key: isabelle-${{ env.ISABELLE_VERSION }}-${{ runner.os }}
           restore-keys: |
             isabelle-${{ env.ISABELLE_VERSION }}-
@@ -624,19 +624,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p isabelle-evidence /opt/isabelle
-          test -f formal/DeterministicScheduler.thy
-          if [ ! -x /opt/isabelle/${ISABELLE_VERSION}/bin/isabelle ]; then
-            curl -fsSL "https://isabelle.in.tum.de/dist/${ISABELLE_VERSION}_linux.tar.gz" -o /tmp/isabelle.tar.gz
-            tar -xzf /tmp/isabelle.tar.gz -C /opt/isabelle
+          mkdir -p isabelle-evidence
+          sudo mkdir -p /opt/isabelle
+          sudo chown -R "$(id -u):$(id -g)" /opt/isabelle
+          if [ ! -f formal/DeterministicScheduler.thy ]; then
+            echo "MISSING formal/DeterministicScheduler.thy" >&2
+            exit 1
           fi
           ISABELLE="/opt/isabelle/${ISABELLE_VERSION}/bin/isabelle"
+          if [ ! -x "$ISABELLE" ]; then
+            URL="https://isabelle.in.tum.de/website-${ISABELLE_VERSION}/dist/${ISABELLE_VERSION}_linux.tar.gz"
+            echo "Downloading $URL" >&2
+            curl -fsSL "$URL" -o /tmp/isabelle.tar.gz
+            tar -xzf /tmp/isabelle.tar.gz -C /opt/isabelle
+          fi
           if [ ! -f formal/ROOT ]; then
             cat > formal/ROOT <<'EOF'
-          session DeterministicScheduler = Main +
-            theories
-              DeterministicScheduler
-          EOF
+session DeterministicScheduler = Main +
+  theories
+    DeterministicScheduler
+EOF
           fi
           "$ISABELLE" build -d formal -v DeterministicScheduler | tee isabelle-evidence/isabelle-build.log
           sha256sum formal/DeterministicScheduler.thy formal/ROOT > isabelle-evidence/isabelle.sha256
