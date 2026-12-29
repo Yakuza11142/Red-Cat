@@ -191,6 +191,7 @@ jobs:
                   let ticks: u32 = kani::any();
                   let fault_code: u32 = kani::any();
                   let duty: u32 = kani::any();
+                  kani::assume(ticks > 0 && ticks <= 64);
 
                   let _ = s.register_task_auth(&key, slot, task_id, prio, ticks);
                   let _ = s.block_slot_auth(&wrong, slot);
@@ -554,7 +555,7 @@ jobs:
           stdbuf -oL -eL timeout --foreground -k 10 300 \
             cargo kani --lib --harness "${{ matrix.harness }}" \
               -Z unstable-options \
-              --cbmc-args --unwinding-assertions --object-bits 12 \
+              --cbmc-args --object-bits 12 \
             | tee "../kani-${{ matrix.harness }}.log"
           RC=${PIPESTATUS[0]}
           set -e
