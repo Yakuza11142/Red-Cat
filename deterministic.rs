@@ -1,5 +1,3 @@
-#![cfg_attr(not(feature = "std"), no_std)]
-
 //! Architecture-agnostic `#![no_std]` deterministic scheduler, epoch-bound
 //! capability auth/lockout state machine, SMP bring-up, and trap/context engine.
 //!
@@ -456,7 +454,7 @@ mod arch_hooks {
             tf.sp_el0 = aligned;
             tf.elr_el1 = entry_pc;
             tf.spsr_el1 = 0x3C5;
-            return frame_addr;
+            frame_addr
         }
         #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
         {
@@ -599,6 +597,11 @@ unsafe extern "C" fn aarch64_trap_common() {
     );
 }
 
+/// AArch64 EL1 exception vector table (2 KiB aligned).
+///
+/// # Safety
+/// Must only be installed into `VBAR_EL1` after the stack pointer and trap handlers
+/// (`rust_sync_entry`, `rust_irq_entry`, `rust_serror_entry`) are valid for this core.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[unsafe(naked)]
 #[unsafe(link_section = ".text.vectors")]
@@ -1658,6 +1661,12 @@ pub fn boot_core_entry(
     arch_hooks::halt_forever();
 }
 
+/// Bare-metal entry point for primary and secondary cores.
+///
+/// # Safety
+/// Must be called once per core at reset with valid linker symbols (`__stack_top`,
+/// `__bss_start`, `__bss_end`), MMU/caches in a consistent boot state, and before any
+/// Rust code accesses uninitialized statics.
 #[cfg(all(not(test), not(feature = "std"), target_os = "none"))]
 pub unsafe fn bare_metal_boot_start() -> ! {
     install_arch_hooks(ArchHooks::default_for_target());
