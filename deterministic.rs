@@ -306,10 +306,6 @@ impl DeterministicScheduler {
         self.consecutive_auth_failures = 0;
     }
 
-    fn deny(&mut self, error: SchedError) -> SchedError {
-        self.record_auth_failure(error)
-    }
-
     pub fn provision_auth_key(&mut self, key: &[u8; AUTH_KEY_LEN]) -> Result<(), SchedError> {
         self.provision_auth_key_with_epoch(key, 1)
     }
@@ -562,7 +558,7 @@ impl DeterministicScheduler {
         let base_cur = self.cursor % MAX_SCHED_SLOTS;
 
         while mask != 0 {
-            let bit = mask & mask.wrapping_neg();
+            let bit = mask.isolate_lowest_one();
             let idx = bit.trailing_zeros() as usize;
             mask ^= bit;
 
@@ -592,7 +588,7 @@ impl DeterministicScheduler {
 
         let mut age_mask = self.ready_mask;
         while age_mask != 0 {
-            let bit = age_mask & age_mask.wrapping_neg();
+            let bit = age_mask.isolate_lowest_one();
             let idx = bit.trailing_zeros() as usize;
             age_mask ^= bit;
 
