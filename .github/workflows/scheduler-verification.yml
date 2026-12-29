@@ -458,7 +458,7 @@ jobs:
           lemma auth_lockout_monotonic:
             assumes "auth_locked s" "provision_model s k ep = (s', err)"
             shows "auth_locked s'"
-            using assms by (simp add: provision_model_def)
+            using assms by (auto simp: provision_model_def split: if_split)
 
           lemma scale_ticks_q16_zero_duty:
             "scale_ticks_q16 b 0 = 0"
