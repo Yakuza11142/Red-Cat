@@ -634,7 +634,8 @@ pub unsafe extern "C" fn aarch64_vector_table() {
 #[repr(C, align(4096))]
 struct CoreStack([u8; CORE_STACK_BYTES]);
 
-static CORE_BOOT_STACKS: [CoreStack; MAX_CORES] = [const { CoreStack([0; CORE_STACK_BYTES]) }; MAX_CORES];
+static CORE_BOOT_STACKS: [CoreStack; MAX_CORES] =
+    [const { CoreStack([0; CORE_STACK_BYTES]) }; MAX_CORES];
 
 static CORE_ONLINE: [AtomicBool; MAX_CORES] = [const { AtomicBool::new(false) }; MAX_CORES];
 
@@ -765,14 +766,20 @@ pub fn validate_memory_maps(
         if r.size_bytes == 0 || (r.base_addr & 0xFFF) != 0 {
             return Err(SchedError::HardwareProfileInvalid);
         }
-        r.base_addr.checked_add(r.size_bytes).ok_or(SchedError::HardwareProfileInvalid)?;
+        r.base_addr
+            .checked_add(r.size_bytes)
+            .ok_or(SchedError::HardwareProfileInvalid)?;
         for other in &ram[i + 1..] {
-            if ranges_overlap(r.base_addr, r.size_bytes, other.base_addr, other.size_bytes).unwrap_or(true) {
+            if ranges_overlap(r.base_addr, r.size_bytes, other.base_addr, other.size_bytes)
+                .unwrap_or(true)
+            {
                 return Err(SchedError::RegionOverlap);
             }
         }
         for m in mmio {
-            if ranges_overlap(r.base_addr, r.size_bytes, m.base_addr, m.size_bytes).unwrap_or(true) {
+            if ranges_overlap(r.base_addr, r.size_bytes, m.base_addr, m.size_bytes)
+                .unwrap_or(true)
+            {
                 return Err(SchedError::RegionOverlap);
             }
         }
@@ -781,9 +788,13 @@ pub fn validate_memory_maps(
         if m.size_bytes == 0 || (m.base_addr & 0xFFF) != 0 {
             return Err(SchedError::HardwareProfileInvalid);
         }
-        m.base_addr.checked_add(m.size_bytes).ok_or(SchedError::HardwareProfileInvalid)?;
+        m.base_addr
+            .checked_add(m.size_bytes)
+            .ok_or(SchedError::HardwareProfileInvalid)?;
         for other in &mmio[i + 1..] {
-            if ranges_overlap(m.base_addr, m.size_bytes, other.base_addr, other.size_bytes).unwrap_or(true) {
+            if ranges_overlap(m.base_addr, m.size_bytes, other.base_addr, other.size_bytes)
+                .unwrap_or(true)
+            {
                 return Err(SchedError::RegionOverlap);
             }
         }
@@ -830,23 +841,40 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
         let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for i in 0..64 {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ ((!e) & g);
-        let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let t2 = s0.wrapping_add(maj);
-        h = g; g = f; f = e; e = d.wrapping_add(t1);
-        d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
     }
-    state[0] = state[0].wrapping_add(a); state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c); state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e); state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g); state[7] = state[7].wrapping_add(h);
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
 }
 
 fn sha256_bytes(chunks: &[&[u8]]) -> [u8; 32] {
@@ -858,7 +886,7 @@ fn sha256_bytes(chunks: &[&[u8]]) -> [u8; 32] {
     let mut buf_len = 0usize;
     let mut total_bits = 0u64;
     for chunk in chunks {
-        total_bits = total_bits.wrapping_add((chunk.len() as u64) * 8);
+        total_bits = total_bits.wrapping_add((chunk.len() as u64).wrapping_mul(8));
         for &b in *chunk {
             buf[buf_len] = b;
             buf_len += 1;
@@ -1106,7 +1134,11 @@ impl DeterministicScheduler {
         self.provision_auth_key_with_epoch(key, 1)
     }
 
-    pub fn provision_auth_key_with_epoch(&mut self, key: &[u8; AUTH_KEY_LEN], epoch: u64) -> Result<(), SchedError> {
+    pub fn provision_auth_key_with_epoch(
+        &mut self,
+        key: &[u8; AUTH_KEY_LEN],
+        epoch: u64,
+    ) -> Result<(), SchedError> {
         if epoch == 0 {
             return Err(SchedError::InvalidParameter);
         }
@@ -1138,7 +1170,11 @@ impl DeterministicScheduler {
         self.verify_auth_key_at_epoch(candidate, ep)
     }
 
-    pub fn verify_auth_key_at_epoch(&mut self, candidate: &[u8; AUTH_KEY_LEN], epoch: u64) -> Result<(), SchedError> {
+    pub fn verify_auth_key_at_epoch(
+        &mut self,
+        candidate: &[u8; AUTH_KEY_LEN],
+        epoch: u64,
+    ) -> Result<(), SchedError> {
         if self.auth_locked {
             self.auth_denials = self.auth_denials.saturating_add(1);
             self.last_event = SchedAuditEvent::AuthLocked;
@@ -1163,8 +1199,15 @@ impl DeterministicScheduler {
         Ok(())
     }
 
-    pub fn rotate_auth_key(&mut self, old_key: &[u8; AUTH_KEY_LEN], new_key: &[u8; AUTH_KEY_LEN]) -> Result<(), SchedError> {
-        let next_epoch = self.key_epoch.saturating_add(1);
+    pub fn rotate_auth_key(
+        &mut self,
+        old_key: &[u8; AUTH_KEY_LEN],
+        new_key: &[u8; AUTH_KEY_LEN],
+    ) -> Result<(), SchedError> {
+        let next_epoch = self
+            .key_epoch
+            .checked_add(1)
+            .ok_or(SchedError::InvalidParameter)?;
         self.rotate_auth_key_to_epoch(old_key, self.key_epoch, new_key, next_epoch)
     }
 
@@ -1261,7 +1304,12 @@ impl DeterministicScheduler {
         Ok(())
     }
 
-    pub fn fault_slot_auth(&mut self, key: &[u8; AUTH_KEY_LEN], slot_idx: usize, fault_code: u32) -> Result<(), SchedError> {
+    pub fn fault_slot_auth(
+        &mut self,
+        key: &[u8; AUTH_KEY_LEN],
+        slot_idx: usize,
+        fault_code: u32,
+    ) -> Result<(), SchedError> {
         self.verify_auth_key(key)?;
         if slot_idx >= MAX_SCHED_SLOTS {
             return Err(SchedError::InvalidParameter);
@@ -1280,7 +1328,11 @@ impl DeterministicScheduler {
         Ok(())
     }
 
-    pub fn unregister_task_auth(&mut self, key: &[u8; AUTH_KEY_LEN], slot_idx: usize) -> Result<(), SchedError> {
+    pub fn unregister_task_auth(
+        &mut self,
+        key: &[u8; AUTH_KEY_LEN],
+        slot_idx: usize,
+    ) -> Result<(), SchedError> {
         self.verify_auth_key(key)?;
         if slot_idx >= MAX_SCHED_SLOTS {
             return Err(SchedError::InvalidParameter);
@@ -1389,11 +1441,19 @@ impl DeterministicScheduler {
         let (consume, accum) = if duty == Q16_UNIT {
             (true, 0)
         } else {
-            let budget = slot.paced_accum_q16 + duty;
-            if budget >= Q16_UNIT { (true, budget - Q16_UNIT) } else { (false, budget) }
+            let budget = slot.paced_accum_q16.saturating_add(duty);
+            if budget >= Q16_UNIT {
+                (true, budget - Q16_UNIT)
+            } else {
+                (false, budget)
+            }
         };
         slot.paced_accum_q16 = accum;
-        let remaining = if slot.remaining_ticks == 0 { slot.default_ticks.max(1) } else { slot.remaining_ticks };
+        let remaining = if slot.remaining_ticks == 0 {
+            slot.default_ticks.max(1)
+        } else {
+            slot.remaining_ticks
+        };
         let after = if consume { remaining - 1 } else { remaining };
         slot.wait_ticks = 0;
         slot.effective_prio = slot.base_prio.min(ceiling);
@@ -1710,4 +1770,114 @@ pub unsafe fn bare_metal_boot_start() -> ! {
     let hw_ids = [0u64];
     let entry_pa = bare_metal_boot_start as *const () as usize as u64;
     boot_core_entry(entry_pa, &hw_ids, &ram, &mmio, &soc_table, false);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Kani Bounded Model-Checking Harnesses
+// ---------------------------------------------------------------------------
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_lowest_bit() {
+        let mask: u64 = kani::any();
+        let bit = lowest_bit(mask);
+        if mask == 0 {
+            assert_eq!(bit, 0);
+        } else {
+            assert_eq!(bit.count_ones(), 1);
+            assert_ne!(mask & bit, 0);
+            assert_eq!(mask & bit.wrapping_sub(1), 0);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_scale_ticks_q16_bounds() {
+        let base: u32 = kani::any();
+        let duty: u32 = kani::any();
+        let scaled = DeterministicScheduler::scale_ticks_q16(base, duty);
+        if base == 0 || duty == 0 {
+            assert_eq!(scaled, 0);
+        } else {
+            assert!(scaled >= 1);
+            assert!(scaled <= base);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_constant_time_eq_32() {
+        let a: [u8; 32] = kani::any();
+        let b: [u8; 32] = kani::any();
+        assert_eq!(constant_time_eq_32(&a, &b), a == b);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_validate_memory_maps_no_panic() {
+        let ram = [RamRegion {
+            base_addr: kani::any(),
+            size_bytes: kani::any(),
+            kind: RamKind::Usable,
+            cacheable: true,
+        }];
+        let mmio = [MmioRegion {
+            base_addr: kani::any(),
+            size_bytes: kani::any(),
+            kind: MmioDeviceKind::InterruptController,
+            device_nGnRnE: kani::any(),
+        }];
+        let allow = [SocMmioSpec {
+            board_id: "kani-board",
+            base_addr: 0x0800_0000,
+            size_bytes: 0x0010_0000,
+            kind: MmioDeviceKind::InterruptController,
+            require_device_ngnrne: true,
+            verified_on_silicon: true,
+        }];
+        let _ = validate_memory_maps(&ram, &mmio, &allow, kani::any());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_scheduler_dispatch_preserves_invariants() {
+        let mut sched = DeterministicScheduler::new(2, 20);
+        let key: [u8; 32] = [0xA5; 32];
+        assert!(sched.provision_auth_key(&key).is_ok());
+
+        let slot_a: usize = kani::any();
+        let slot_b: usize = kani::any();
+        kani::assume(slot_a < MAX_SCHED_SLOTS && slot_b < MAX_SCHED_SLOTS && slot_a != slot_b);
+
+        let prio_a: u8 = kani::any();
+        let prio_b: u8 = kani::any();
+        let ticks_a: u32 = kani::any();
+        let ticks_b: u32 = kani::any();
+        let duty: u32 = kani::any();
+
+        assert!(sched.register_task_auth(&key, slot_a, 1, prio_a, ticks_a).is_ok());
+        assert!(sched.register_task_auth(&key, slot_b, 2, prio_b, ticks_b).is_ok());
+        assert!(sched.validate_invariants().is_ok());
+
+        let _ = sched.dispatch_tick(duty);
+        assert!(sched.validate_invariants().is_ok());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_auth_lockout_after_max_failures() {
+        let mut sched = DeterministicScheduler::new(2, 20);
+        let key: [u8; 32] = [0x11; 32];
+        let bad: [u8; 32] = [0x22; 32];
+        assert!(sched.provision_auth_key(&key).is_ok());
+
+        for _ in 0..MAX_AUTH_FAILURES_BEFORE_LOCK - 1 {
+            assert_eq!(sched.verify_auth_key(&bad), Err(SchedError::AuthMismatch));
+            assert!(!sched.is_auth_locked());
+        }
+        assert_eq!(sched.verify_auth_key(&bad), Err(SchedError::AuthLocked));
+        assert!(sched.is_auth_locked());
+        assert_eq!(sched.verify_auth_key(&key), Err(SchedError::AuthLocked));
+    }
 }
