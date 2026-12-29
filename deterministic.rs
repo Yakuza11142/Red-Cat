@@ -21,6 +21,11 @@ pub const MAX_AUTH_FAILURES_BEFORE_LOCK: u64 = 16;
 
 const _: () = assert!(MAX_SCHED_SLOTS == 64);
 
+#[inline(always)]
+const fn lowest_bit(mask: u64) -> u64 {
+    mask & mask.wrapping_neg()
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SchedSlotState {
@@ -369,13 +374,17 @@ impl DeterministicScheduler {
         if !self.key_provisioned || is_zero_key(&self.auth_key) {
             return Err(self.record_auth_failure(SchedError::KeyNotProvisioned));
         }
-        if expected_epoch != self.key_epoch {
-            return Err(self.record_auth_failure(SchedError::StaleEpoch));
-        }
         if is_zero_key(candidate) {
             return Err(self.record_auth_failure(SchedError::ZeroAuthKey));
         }
-        if !constant_time_eq_32(&self.auth_key, candidate) {
+        let key_ok = constant_time_eq_32(&self.auth_key, candidate);
+        let epoch_ok = expected_epoch == self.key_epoch;
+        if !epoch_ok {
+            // Preserve AuthLocked if both fail and cross the threshold, otherwise StaleEpoch.
+            let err = self.record_auth_failure(SchedError::StaleEpoch);
+            return Err(err);
+        }
+        if !key_ok {
             return Err(self.record_auth_failure(SchedError::AuthMismatch));
         }
         self.record_auth_success();
@@ -398,13 +407,14 @@ impl DeterministicScheduler {
         next: &[u8; AUTH_KEY_LEN],
         next_epoch: u64,
     ) -> Result<(), SchedError> {
-        self.verify_auth_key_at_epoch(current, current_epoch)?;
+        // Validate `next` parameters before mutating auth failure counters on `current`.
         if next_epoch <= self.key_epoch {
             return Err(SchedError::StaleEpoch);
         }
         if is_zero_key(next) {
-            return Err(self.record_auth_failure(SchedError::ZeroAuthKey));
+            return Err(SchedError::ZeroAuthKey);
         }
+        self.verify_auth_key_at_epoch(current, current_epoch)?;
         if constant_time_eq_32(&self.auth_key, next) {
             return Err(SchedError::InvalidParameter);
         }
@@ -558,7 +568,7 @@ impl DeterministicScheduler {
         let base_cur = self.cursor % MAX_SCHED_SLOTS;
 
         while mask != 0 {
-            let bit = mask.isolate_lowest_one();
+            let bit = lowest_bit(mask);
             let idx = bit.trailing_zeros() as usize;
             mask ^= bit;
 
@@ -588,7 +598,7 @@ impl DeterministicScheduler {
 
         let mut age_mask = self.ready_mask;
         while age_mask != 0 {
-            let bit = age_mask.isolate_lowest_one();
+            let bit = lowest_bit(age_mask);
             let idx = bit.trailing_zeros() as usize;
             age_mask ^= bit;
 
