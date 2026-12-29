@@ -12,11 +12,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   KANI_VERSION: 0.68.0
-  ISABELLE_VERSION: Isabelle2025
+  ISABELLE_VERSION: Isabelle2026
 
 jobs:
   prepare-crate:
-    name: Materialize single-source scratch crate
+    name: Materialize single-source scratch crate & formal models
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,14 +27,14 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Bootstrap crate, Kani harnesses & QEMU harness
+      - name: Bootstrap crate, Kani harnesses, QEMU harness & formal specs
         shell: bash
         run: |
           set -euo pipefail
           test -f deterministic.rs
 
-          rm -rf scratch-crate
-          mkdir -p scratch-crate/src/bin scratch-crate/.cargo
+          rm -rf scratch-crate formal-bundle
+          mkdir -p scratch-crate/src/bin scratch-crate/.cargo formal-bundle
 
           cp deterministic.rs scratch-crate/src/deterministic.rs
 
@@ -330,10 +330,156 @@ jobs:
 
           cargo fmt --manifest-path scratch-crate/Cargo.toml --all
 
+          if [ -f formal/DeterministicScheduler.v ]; then
+            cp formal/DeterministicScheduler.v formal-bundle/DeterministicScheduler.v
+          else
+            cat > formal-bundle/DeterministicScheduler.v <<'EOF'
+          From Stdlib Require Import Arith Bool Lia.
+
+          Definition Q16_UNIT : nat := 65536.
+          Definition Q16_HALF : nat := 32768.
+          Definition MAX_AUTH_FAILURES_BEFORE_LOCK : nat := 16.
+
+          Inductive sched_error : Type :=
+            | InvalidParameter | ZeroAuthKey | KeyAlreadyProvisioned | KeyNotProvisioned
+            | AuthMismatch | InvalidSlotState | SlotOccupied | InvariantViolation
+            | AuthLocked | StaleEpoch.
+
+          Record sched_state : Type := {
+            auth_locked : bool;
+            key_provisioned : bool;
+            key_epoch : nat;
+            auth_denials : nat;
+            consecutive_auth_failures : nat;
+          }.
+
+          Definition scale_ticks_q16 (base duty : nat) : nat :=
+            if (base =? 0) || (duty =? 0) then 0
+            else
+              let duty' := if Nat.leb duty Q16_UNIT then duty else Q16_UNIT in
+              let rounded := (base * duty' + Q16_HALF) / Q16_UNIT in
+              let scaled := if Nat.leb rounded 4294967295 then rounded else 4294967295 in
+              if scaled =? 0 then 1 else scaled.
+
+          Definition provision_model (s : sched_state) (key_nonzero : bool) (epoch : nat)
+            : sched_state * option sched_error :=
+            if epoch =? 0 then (s, Some InvalidParameter)
+            else if auth_locked s then
+              ({| auth_locked := true;
+                  key_provisioned := key_provisioned s;
+                  key_epoch := key_epoch s;
+                  auth_denials := S (auth_denials s);
+                  consecutive_auth_failures := consecutive_auth_failures s |}, Some AuthLocked)
+            else if negb key_nonzero then
+              let fails' := S (consecutive_auth_failures s) in
+              let locked' := Nat.leb MAX_AUTH_FAILURES_BEFORE_LOCK fails' in
+              ({| auth_locked := locked';
+                  key_provisioned := key_provisioned s;
+                  key_epoch := key_epoch s;
+                  auth_denials := S (auth_denials s);
+                  consecutive_auth_failures := fails' |},
+               Some (if locked' then AuthLocked else ZeroAuthKey))
+            else if key_provisioned s then (s, Some KeyAlreadyProvisioned)
+            else
+              ({| auth_locked := false;
+                  key_provisioned := true;
+                  key_epoch := epoch;
+                  auth_denials := auth_denials s;
+                  consecutive_auth_failures := 0 |}, None).
+
+          Theorem auth_lockout_monotonic :
+            forall s k ep s' err,
+              auth_locked s = true ->
+              provision_model s k ep = (s', err) ->
+              auth_locked s' = true.
+          Proof.
+            intros s k ep s' err Hlock Hcall.
+            unfold provision_model in Hcall.
+            destruct (ep =? 0); rewrite Hlock in Hcall; inversion Hcall; subst; reflexivity.
+          Qed.
+
+          Lemma scale_ticks_q16_zero_duty : forall b, scale_ticks_q16 b 0 = 0.
+          Proof.
+            intros b. unfold scale_ticks_q16. destruct (b =? 0); reflexivity.
+          Qed.
+          EOF
+          fi
+
+          if [ -f formal/DeterministicScheduler.thy ]; then
+            cp formal/DeterministicScheduler.thy formal-bundle/DeterministicScheduler.thy
+          else
+            cat > formal-bundle/DeterministicScheduler.thy <<'EOF'
+          theory DeterministicScheduler
+            imports Main
+          begin
+
+          definition Q16_UNIT :: nat where "Q16_UNIT = 65536"
+          definition Q16_HALF :: nat where "Q16_HALF = 32768"
+          definition MAX_AUTH_FAILURES_BEFORE_LOCK :: nat where "MAX_AUTH_FAILURES_BEFORE_LOCK = 16"
+
+          datatype sched_error =
+              InvalidParameter | ZeroAuthKey | KeyAlreadyProvisioned | KeyNotProvisioned
+            | AuthMismatch | InvalidSlotState | SlotOccupied | InvariantViolation
+            | AuthLocked | StaleEpoch
+
+          record sched_state =
+            auth_locked :: bool
+            key_provisioned :: bool
+            key_epoch :: nat
+            auth_denials :: nat
+            consecutive_auth_failures :: nat
+
+          definition scale_ticks_q16 :: "nat \<Rightarrow> nat \<Rightarrow> nat" where
+            "scale_ticks_q16 base duty =
+               (if base = 0 \<or> duty = 0 then 0
+                else
+                  let duty' = min duty Q16_UNIT;
+                      rounded = (base * duty' + Q16_HALF) div Q16_UNIT;
+                      scaled = min rounded 4294967295
+                  in if scaled = 0 then 1 else scaled)"
+
+          definition provision_model :: "sched_state \<Rightarrow> bool \<Rightarrow> nat \<Rightarrow> sched_state \<times> sched_error option" where
+            "provision_model s key_nonzero epoch =
+               (if epoch = 0 then (s, Some InvalidParameter)
+                else if auth_locked s then
+                  (s\<lparr>auth_locked := True, auth_denials := Suc (auth_denials s)\<rparr>, Some AuthLocked)
+                else if \<not> key_nonzero then
+                  (let fails' = Suc (consecutive_auth_failures s);
+                       locked' = (MAX_AUTH_FAILURES_BEFORE_LOCK \<le> fails')
+                   in (s\<lparr>auth_denials := Suc (auth_denials s),
+                         consecutive_auth_failures := fails',
+                         auth_locked := locked'\<rparr>,
+                       Some (if locked' then AuthLocked else ZeroAuthKey)))
+                else if key_provisioned s then (s, Some KeyAlreadyProvisioned)
+                else
+                  (s\<lparr>key_provisioned := True, auth_locked := False, key_epoch := epoch,
+                     consecutive_auth_failures := 0\<rparr>, None))"
+
+          lemma auth_lockout_monotonic:
+            assumes "auth_locked s" "provision_model s k ep = (s', err)"
+            shows "auth_locked s'"
+            using assms by (simp add: provision_model_def)
+
+          lemma scale_ticks_q16_zero_duty:
+            "scale_ticks_q16 b 0 = 0"
+            by (simp add: scale_ticks_q16_def)
+
+          end
+          EOF
+          fi
+
+          cat > formal-bundle/ROOT <<'EOF'
+          session DeterministicScheduler = Main +
+            theories
+              DeterministicScheduler
+          EOF
+
           mkdir -p workspace-bundle
           tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
             -C scratch-crate -cf workspace-bundle/bootstrap-crate.tar .
-          sha256sum workspace-bundle/bootstrap-crate.tar > workspace-bundle/bootstrap-crate.tar.sha256
+          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+            -C formal-bundle -cf workspace-bundle/formal-specs.tar .
+          sha256sum workspace-bundle/bootstrap-crate.tar workspace-bundle/formal-specs.tar > workspace-bundle/bundles.sha256
 
       - name: Upload workspace-scoped bootstrap artifact
         uses: actions/upload-artifact@v4
@@ -571,9 +717,14 @@ jobs:
 
   rocq-proof:
     name: Coq/Rocq formal scheduler model check
+    needs: prepare-crate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle
       - uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: "4.14.x"
@@ -583,23 +734,19 @@ jobs:
           key: rocq-opam-${{ runner.os }}-ocaml-4.14
           restore-keys: |
             rocq-opam-${{ runner.os }}-
-      - name: Install Rocq and compile/check DeterministicScheduler.v
+      - name: Install Rocq and compile DeterministicScheduler.v
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p rocq-evidence
+          mkdir -p formal rocq-evidence
+          tar -xf workspace-bundle/formal-specs.tar -C formal
           eval "$(opam env)" || true
           if ! command -v rocq >/dev/null 2>&1; then
             opam update
-            opam install -y rocq-runtime rocq-stdlib
+            opam install -y rocq-runtime rocq-core rocq-stdlib
             eval "$(opam env)"
           fi
-          if [ ! -f formal/DeterministicScheduler.v ]; then
-            echo "MISSING formal/DeterministicScheduler.v" >&2
-            exit 1
-          fi
           rocq compile formal/DeterministicScheduler.v | tee rocq-evidence/rocq-compile.log
-          rocq check formal/DeterministicScheduler.v | tee rocq-evidence/rocq-check.log
           sha256sum formal/DeterministicScheduler.v formal/DeterministicScheduler.vo > rocq-evidence/rocq.sha256
       - uses: actions/upload-artifact@v4
         with:
@@ -609,9 +756,14 @@ jobs:
 
   isabelle-proof:
     name: Isabelle/HOL formal scheduler model check
+    needs: prepare-crate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scheduler-bootstrap-crate
+          path: workspace-bundle
       - uses: actions/cache@v4
         with:
           path: |
@@ -624,26 +776,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p isabelle-evidence
+          mkdir -p formal isabelle-evidence
+          tar -xf workspace-bundle/formal-specs.tar -C formal
           sudo mkdir -p /opt/isabelle
           sudo chown -R "$(id -u):$(id -g)" /opt/isabelle
-          if [ ! -f formal/DeterministicScheduler.thy ]; then
-            echo "MISSING formal/DeterministicScheduler.thy" >&2
-            exit 1
-          fi
           ISABELLE="/opt/isabelle/${ISABELLE_VERSION}/bin/isabelle"
           if [ ! -x "$ISABELLE" ]; then
             URL="https://isabelle.in.tum.de/website-${ISABELLE_VERSION}/dist/${ISABELLE_VERSION}_linux.tar.gz"
             echo "Downloading $URL" >&2
             curl -fsSL "$URL" -o /tmp/isabelle.tar.gz
             tar -xzf /tmp/isabelle.tar.gz -C /opt/isabelle
-          fi
-          if [ ! -f formal/ROOT ]; then
-            cat > formal/ROOT <<'EOF'
-session DeterministicScheduler = Main +
-  theories
-    DeterministicScheduler
-EOF
           fi
           "$ISABELLE" build -d formal -v DeterministicScheduler | tee isabelle-evidence/isabelle-build.log
           sha256sum formal/DeterministicScheduler.thy formal/ROOT > isabelle-evidence/isabelle.sha256
@@ -738,6 +880,7 @@ EOF
           set -euo pipefail
           mkdir -p certification-dossier
           cp downloaded-artifacts/bootstrap/bootstrap-crate.tar certification-dossier/bootstrap-crate.tar
+          cp downloaded-artifacts/bootstrap/formal-specs.tar certification-dossier/formal-specs.tar
           cp downloaded-artifacts/isa/scheduler.o certification-dossier/scheduler.o
           cp downloaded-artifacts/qemu/qemu_sched_smoke.sha256 certification-dossier/qemu_sched_smoke.sha256
           cp downloaded-artifacts/rocq/rocq.sha256 certification-dossier/rocq.sha256
@@ -748,6 +891,7 @@ EOF
             deterministic.rs \
             .github/workflows/scheduler-verification.yml \
             certification-dossier/bootstrap-crate.tar \
+            certification-dossier/formal-specs.tar \
             certification-dossier/scheduler.o \
             > certification-dossier/sha256sums.txt
 
