@@ -8,7 +8,11 @@
 
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
-use core::ptr::{read_volatile, write_volatile, NonNull};
+#[cfg(all(not(test), not(feature = "std"), target_os = "none"))]
+use core::ptr::NonNull;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+use core::ptr::read_volatile;
+use core::ptr::write_volatile;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub const MAX_SCHED_SLOTS: usize = 64;
@@ -85,6 +89,7 @@ static TIMER_REARM_FN: AtomicUsize = AtomicUsize::new(0);
 static SMP_WAKE_FN: AtomicUsize = AtomicUsize::new(0);
 static STACK_INIT_FN: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_INITIALIZED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(not(test), not(feature = "std"), target_os = "none"))]
 static BSS_READY: AtomicBool = AtomicBool::new(false);
 
 fn ensure_default_hooks_installed() {
@@ -460,6 +465,7 @@ mod arch_hooks {
         }
     }
 
+    #[cfg(all(not(test), not(feature = "std"), target_os = "none"))]
     #[inline(always)]
     pub unsafe fn set_stack_pointer(stack_top: usize) {
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -470,16 +476,6 @@ mod arch_hooks {
         core::arch::asm!("mov rsp, {sp}", sp = in(reg) stack_top, options(nostack));
         #[cfg(all(target_arch = "riscv64", target_os = "none"))]
         core::arch::asm!("mv sp, {sp}", sp = in(reg) stack_top, options(nomem, nostack));
-        #[cfg(not(all(
-            target_os = "none",
-            any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "x86_64",
-                target_arch = "riscv64"
-            )
-        )))]
-        let _ = stack_top;
     }
 }
 
@@ -733,6 +729,7 @@ pub struct MmioRegion {
     pub base_addr: u64,
     pub size_bytes: u64,
     pub kind: MmioDeviceKind,
+    #[allow(non_snake_case)]
     pub device_nGnRnE: bool,
 }
 
@@ -1433,7 +1430,10 @@ impl PerCoreSchedCell {
         let _guard = IrqGuard::enter();
         unsafe { f(&mut *self.inner.get()) }
     }
-    /// Caller MUST hold `IrqGuard` for this core.
+    /// Advances the scheduler by one tick on this core.
+    ///
+    /// # Safety
+    /// Caller MUST hold `IrqGuard` for this core, ensuring exclusive access to `self.inner`.
     pub unsafe fn dispatch_tick_locked(&self, duty_scale_q16: u32) -> Option<usize> {
         (*self.inner.get()).dispatch_tick(duty_scale_q16)
     }
