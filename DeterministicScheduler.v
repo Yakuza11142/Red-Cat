@@ -77,6 +77,8 @@ Record scheduler_state : Type := {
   key_present : bool; (* non-zero provisioned key *)
 }.
 
+Definition result_t : Type := (scheduler_state * option sched_error)%type.
+
 Definition clamp_to_ceiling (ceiling prio : nat) : nat :=
   if Nat.leb prio ceiling then prio else ceiling.
 
@@ -196,8 +198,7 @@ Definition provision_auth_key_with_epoch_model
        auth_denials := auth_denials s;
        consecutive_auth_failures := 0;
        key_present := true;
-     |}, None)
-where "'result_t'" := (scheduler_state * option sched_error)%type.
+     |}, None).
 
 (* Theorem 1: Lockout is monotonic (once locked, stays locked) *)
 Theorem auth_lockout_monotonic :
@@ -227,7 +228,9 @@ Proof.
   unfold scale_ticks_q16.
   apply Nat.eqb_neq in Hb. apply Nat.eqb_neq in Hd.
   rewrite Hb, Hd. simpl.
-  destruct (Nat.leb _ 4294967295) eqn:E; simpl.
-  - destruct (Nat.eqb _ 0) eqn:Z; [lia | lia].
-  - lia.
+  destruct (Nat.leb duty Q16_UNIT);
+    destruct (Nat.leb ((base * _) / Q16_UNIT) 4294967295);
+    destruct (Nat.eqb _ 0) eqn:Z;
+    try (apply Nat.eqb_eq in Z; rewrite Z);
+    lia.
 Qed.
